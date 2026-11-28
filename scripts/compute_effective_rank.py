@@ -7,7 +7,7 @@ Then  erank(R) = exp( - sum_i p_i log p_i ).
 
 We replicate the manuscript's correlation pipeline exactly: fit a shrinkage
 correlation (shrinkage=0.1) on the train split train_len = min(2000, 0.6 T),
-matching scripts/robustness_multidataset.py. The same recipe is applied to all
+matching scripts/exp1_unified_sota.py. The same recipe is applied to all
 three panels so the numbers are directly comparable.
 Stdlib + numpy (numpy already required by the repo venv).
 """

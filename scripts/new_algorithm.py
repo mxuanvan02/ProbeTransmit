@@ -36,10 +36,11 @@ self-contained smoke test:
 from __future__ import annotations
 
 import sys
-from math import erf
+from math import sqrt
 from pathlib import Path
 
 import numpy as np
+from scipy.special import erf as _scipy_erf
 
 # Make src/ importable whether run from repo root or scripts/.
 ROOT = Path(__file__).resolve().parents[1]
@@ -216,29 +217,15 @@ class CorrVoUProbe(Policy):
             # Severity-aware VoU (Bayes expected operational cost, math-first):
             #   Danger = P_vio  +  (kappa/RANGE) * ES,   ES = E[(X-u)_+]
             # Classic P_vio is the leading (eps^0) term; the expected-shortfall
-            # ES is the severity correction (LEVEL, not reduction), large exactly
-            # near/over a bound. Reduces to classic as the field gets stationary
-            # (suppression lemma: ES/P_vio -> v/(u-mu) -> 0). See
-            # docs/severity_vou_derivation.md.
+            # ES is evaluated under the same empirical residual law F_m (or
+            # Gaussian fallback when no empirical residuals are set).
             vv = np.maximum(v, 1e-12)
-            sd = np.sqrt(vv)
             p_vio = state.ar.empirical_safety_prob(
                 mu, vv, safe_min=safety.SAFE_MIN, safe_max=safety.SAFE_MAX,
             )
-
-            def _phi(zz):
-                return np.exp(-0.5 * zz * zz) / np.sqrt(2 * np.pi)
-
-            def _Phi(zz):
-                return 0.5 * (1.0 + np.vectorize(erf)(zz / np.sqrt(2.0)))
-
-            # E[(X-Smax)_+] for X~N(mu,vv)
-            z_hi = (mu - safety.SAFE_MAX) / sd
-            es_hi = sd * (_phi(z_hi) + z_hi * _Phi(z_hi))
-            # E[(Smin-X)_+]
-            z_lo = (safety.SAFE_MIN - mu) / sd
-            es_lo = sd * (_phi(z_lo) + z_lo * _Phi(z_lo))
-            es = np.maximum(es_hi, 0.0) + np.maximum(es_lo, 0.0)
+            es = state.ar.empirical_expected_shortfall(
+                mu, vv, safe_min=safety.SAFE_MIN, safe_max=safety.SAFE_MAX,
+            )
             danger = p_vio + (self.rho / safety.RANGE) * es
             return track + self.lambda_safety * danger * xh_safe
 
@@ -260,8 +247,8 @@ class CorrVoUProbe(Policy):
             z_lo = (safety.SAFE_MIN - mu) / sd
             phi = np.exp(-0.5 * z_hi * z_hi) / np.sqrt(2 * np.pi)
             phi_lo = np.exp(-0.5 * z_lo * z_lo) / np.sqrt(2 * np.pi)
-            Phi_hi = 0.5 * (1.0 + np.vectorize(erf)(z_hi / np.sqrt(2)))
-            Phi_lo = 0.5 * (1.0 + np.vectorize(erf)(z_lo / np.sqrt(2)))
+            Phi_hi = 0.5 * (1.0 + _scipy_erf(z_hi / np.sqrt(2)))
+            Phi_lo = 0.5 * (1.0 + _scipy_erf(z_lo / np.sqrt(2)))
             up = sd * phi + (mu - safety.SAFE_MAX) * Phi_hi
             lo = sd * phi_lo + (safety.SAFE_MIN - mu) * Phi_lo
             exceedance = (np.maximum(up, 0.0) + np.maximum(lo, 0.0)) / safety.RANGE
@@ -310,9 +297,7 @@ class CorrVoUProbe(Policy):
             (state.xh >= safety.SAFE_MIN) & (state.xh <= safety.SAFE_MAX)
         ).astype(float)
         p_succ = np.clip(predict_success_vec(state.pi_bad, state.channel), 0.25, 1.0)
-        debt = service_debt(
-            state.probe_counts, state.total_probe_choices, state.probe_target_share()
-        )
+        debt = state.fairness_debt("probe")
 
         # Correlation matrix R: passed in, cached in extras, or identity.
         R = self.corr
@@ -327,7 +312,7 @@ class CorrVoUProbe(Policy):
         if (not self.use_correlation_credit) or np.allclose(off_diag, 0.0):
             vou = self._vou_value(state, mu, var, xh_safe, track)
             score = p_succ * vou + self.w_debt * debt
-            return topk(score, b)
+            return topk(score, b, tie_breaker=state.probe_service_age)
 
         # --- Event-confirmation mode: correlation AMPLIFIES (does not replace) -
         # Rationale: in threshold problems, inferring a peer's danger does not

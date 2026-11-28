@@ -90,7 +90,8 @@ def step_state_vec(
 
 def stationary_bad_belief_vec(params: ChannelParams, n: int) -> np.ndarray:
     """(N,) vector initialised to the stationary P(bad) for every sensor."""
-    return np.full(n, stationary_bad_belief(params), dtype=float)
+    val = np.asarray(params.p_gb, dtype=float) / (np.asarray(params.p_gb, dtype=float) + np.asarray(params.p_bg, dtype=float))
+    return np.broadcast_to(val, (n,)).astype(float).copy()
 
 
 def update_bad_belief_vec(
@@ -120,3 +121,33 @@ def predict_success_vec(prior_bad: np.ndarray, params: ChannelParams) -> np.ndar
     """(N,) per-arm expected delivery success probability."""
     prior_bad = np.asarray(prior_bad, dtype=float)
     return prior_bad * params.p_ok_bad + (1.0 - prior_bad) * params.p_ok_good
+
+
+def step_state_correlated_vec(
+    params: ChannelParams,
+    rng: np.random.Generator,
+    bad: np.ndarray,
+    served: np.ndarray,
+    rho_ch: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Advance N Gilbert-Elliott links with spatially correlated mode shocks.
+
+    With probability ``rho_ch`` in [0, 1], all links share a common mode-transition
+    uniform draw U_common; with probability 1 - rho_ch, link i uses its own
+    independent draw. Preserves exact marginal stationary distribution pi^B and
+    exact marginal transition probabilities (p_gb, p_bg), while varying inter-arm
+    correlation from 0 (independent) to 1 (fully shared fading).
+    """
+    bad = np.asarray(bad, dtype=bool).copy()
+    n = bad.shape[0]
+    rho = float(np.clip(rho_ch, 0.0, 1.0))
+    u_common = rng.random()
+    u_ind = rng.random(n)
+    use_common = rng.random(n) < rho
+    u = np.where(use_common, u_common, u_ind)
+
+    bad = np.where(bad, u < (1.0 - params.p_bg), u < params.p_gb)
+
+    p_ok = np.where(bad, params.p_ok_bad, params.p_ok_good)
+    ok = (rng.random(n) < p_ok) & np.asarray(served, dtype=bool)
+    return ok, bad

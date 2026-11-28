@@ -19,6 +19,7 @@ from .channel import (
     stationary_bad_belief,
     update_bad_belief,
     step_state_vec,
+    step_state_correlated_vec,
     stationary_bad_belief_vec,
     update_bad_belief_vec,
 )
@@ -39,7 +40,10 @@ def run_window(
     b_payload: int,
     metadata_noise: float = 0.0,
     metadata_loss: float = 0.0,
-    debt_mode: str = "bounded",
+    debt_mode: str = "accumulating",
+    grace_mult: float = 2.0,
+    rho_ch: float = 0.0,
+    compute_diagnostics: bool = True,
 ) -> dict:
     rng = np.random.default_rng(seed)
     n = data.shape[1]
@@ -70,6 +74,7 @@ def run_window(
         last_metadata=last_metadata,
         last_metadata_age=last_metadata_age,
         debt_mode=debt_mode,
+        grace_mult=grace_mult,
         probe_service_age=np.zeros(n, dtype=float),
         payload_service_age=np.zeros(n, dtype=float),
     )
@@ -81,36 +86,38 @@ def run_window(
     payload_success_history = []
     debt_changes = 0
     payload_steps = 0
+    max_payload_service_age = 0.0
 
     for k in range(start + 1, end):
         x_true = data[k]
+        # Advance stage service ages at the start of slot k (matching t - ell_i(t))
+        if state.probe_service_age is not None and b_probe > 0:
+            state.probe_service_age += 1.0
+        if state.payload_service_age is not None:
+            state.payload_service_age += 1.0
+            max_payload_service_age = max(max_payload_service_age, float(state.payload_service_age.max()))
+
         probe_set, payload_set, metadata, mask = policy.step(
             state,
             x_true,
             metadata_noise=metadata_noise,
             metadata_loss=metadata_loss,
         )
-        # Record probe usage
+        # Record probe usage and reset selected nodes' probe service age
         for i in probe_set:
             state.probe_counts[i] += 1
             state.total_probe_choices += 1
-        # Accumulating-debt bookkeeping: age-of-service for the probe stage
-        # (slots since last probed). Served -> 0, others +1. Used only when
-        # debt_mode == "accumulating"; harmless otherwise.
-        if state.probe_service_age is not None and b_probe > 0:
-            state.probe_service_age += 1.0
-            if len(probe_set) > 0:
-                state.probe_service_age[np.asarray(probe_set, dtype=int)] = 0.0
-        metadata_seen.append(float(mask.mean()) if state.b_probe > 0 else 0.0)
-
-        # Track whether payload set differs from a safety-only ranking (without debt).
-        from .policies import metadata_safety_value
-        values_only = metadata_safety_value(state, metadata, mask)
-        safety_only_top = tuple(np.argsort(values_only)[::-1][: state.b_payload])
-        actual_top = tuple(payload_set)
-        if safety_only_top != actual_top:
-            debt_changes += 1
-        payload_steps += 1
+        if state.probe_service_age is not None and b_probe > 0 and len(probe_set) > 0:
+            state.probe_service_age[np.asarray(probe_set, dtype=int)] = 0.0
+        if compute_diagnostics:
+            metadata_seen.append(float(mask.mean()) if state.b_probe > 0 else 0.0)
+            from .policies import metadata_safety_value
+            values_only = metadata_safety_value(state, metadata, mask)
+            safety_only_top = tuple(np.argsort(values_only)[::-1][: state.b_payload])
+            actual_top = tuple(payload_set)
+            if safety_only_top != actual_top:
+                debt_changes += 1
+            payload_steps += 1
 
         # Apply payload deliveries through PER-ARM independent channels.
         state.age += 1
@@ -122,7 +129,10 @@ def run_window(
             state.total_payload_choices += int(payload_idx.size)
         # Advance all N latent G-E modes (restless) and draw delivery outcomes
         # for served sensors; unserved sensors' modes still drift.
-        ok_vec, bad = step_state_vec(channel, rng, bad, served)
+        if rho_ch > 0.0:
+            ok_vec, bad = step_state_correlated_vec(channel, rng, bad, served, rho_ch=rho_ch)
+        else:
+            ok_vec, bad = step_state_vec(channel, rng, bad, served)
         # Per-arm belief filter (predict-all, update-served).
         state.pi_bad = update_bad_belief_vec(state.pi_bad, ok_vec, served, channel)
         # Successful deliveries refresh the held estimate and reset age.
@@ -134,12 +144,9 @@ def run_window(
         # Record the misses among served sensors too (for success-rate metric).
         n_miss = int(served.sum()) - int(success_idx.size)
         payload_success_history.extend([0] * n_miss)
-        # Accumulating-debt bookkeeping: age-of-service for the payload stage
-        # (slots since last selected for payload). Served -> 0, others +1.
-        if state.payload_service_age is not None:
-            state.payload_service_age += 1.0
-            if len(payload_set) > 0:
-                state.payload_service_age[np.asarray(payload_set, dtype=int)] = 0.0
+        # Reset selected nodes' payload service age immediately after Stage-2 selection.
+        if state.payload_service_age is not None and len(payload_set) > 0:
+            state.payload_service_age[np.asarray(payload_set, dtype=int)] = 0.0
 
         # Per-step metrics
         step_loss, step_missed, _ = safety.loss_terms(x_true, state.xh)
@@ -159,6 +166,8 @@ def run_window(
     err_arr = np.asarray(err_history)
     losses_arr = np.asarray(losses)
     missed_arr = np.asarray(missed)
+    over_arr = np.asarray(overshoot_history) if overshoot_history else np.zeros((1, n))
+    nz_over = over_arr[over_arr > 0.0]
     return {
         "policy": policy.name,
         "channel": channel.name,
@@ -173,17 +182,19 @@ def run_window(
         "rmse_mean": float(np.mean(np.sqrt(np.mean(err_arr ** 2, axis=0)))),
         "loss_mean": float(losses_arr.mean()),
         "missed_violation_pct": float(100 * missed_arr.mean()),
-        "overshoot_p90": float(np.percentile(np.asarray(overshoot_history), 90)),
-        "overshoot_p99": float(np.percentile(np.asarray(overshoot_history), 99)),
-        "overshoot_max": float(np.max(overshoot_history)) if overshoot_history else 0.0,
-        "metadata_seen_frac_mean": float(np.mean(metadata_seen)),
-        "debt_changed_decision_pct": float(100 * debt_changes / max(payload_steps, 1)),
+        "overshoot_p90": float(np.percentile(over_arr, 90)),
+        "overshoot_p99": float(np.percentile(over_arr, 99)),
+        "overshoot_max": float(np.max(over_arr)),
+        "overshoot_cond_mean": float(nz_over.mean()) if nz_over.size > 0 else 0.0,
+        "metadata_seen_frac_mean": float(np.mean(metadata_seen)) if metadata_seen else 0.0,
+        "debt_changed_decision_pct": float(100 * debt_changes / max(payload_steps, 1)) if compute_diagnostics else 0.0,
         "payload_success_pct": float(100 * np.mean(payload_success_history)) if payload_success_history else 100.0,
         "payload_fairness_jain": safety.jain(state.payload_counts),
         "probe_fairness_jain": safety.jain(state.probe_counts) if state.b_probe > 0 else 1.0,
         "max_age": float(state.age.max()),
         "avg_age": float(state.age.mean()),
-        "max_payload_debt": float(np.max(np.maximum(state.payload_target_share() * state.total_payload_choices - state.payload_counts, 0.0)) / max(state.total_payload_choices, 1)),
+        "max_payload_service_age": float(max_payload_service_age),
+        "max_payload_debt": float(np.max(np.maximum((1.0 / max(n, 1)) * state.total_payload_choices - state.payload_counts, 0.0)) / max(state.total_payload_choices, 1)),
     }
 
 

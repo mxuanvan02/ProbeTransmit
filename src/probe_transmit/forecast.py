@@ -24,19 +24,19 @@ probability and is therefore conservative for safety monitoring.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
-from math import erf, sqrt
+from dataclasses import dataclass, field
+from math import sqrt
 
 import numpy as np
+from scipy.special import erf as _scipy_erf
 
 _SQRT2 = sqrt(2.0)
 
 
 def _norm_cdf(z: np.ndarray) -> np.ndarray:
-    """Vectorized standard-normal CDF via erf (no SciPy dependency)."""
+    """Vectorized standard-normal CDF via scipy.special.erf."""
     z = np.asarray(z, dtype=float)
-    # erf is scalar in math; vectorize once.
-    return 0.5 * (1.0 + np.vectorize(erf)(z / _SQRT2))
+    return 0.5 * (1.0 + _scipy_erf(z / _SQRT2))
 
 
 def _one_sided_first_passage(
@@ -111,6 +111,9 @@ class AR1Model:
     beta: np.ndarray
     sigma: np.ndarray
     residuals: np.ndarray | None = None
+    _sorted_z: np.ndarray | None = field(default=None, init=False, repr=False)
+    _prefix_z: np.ndarray | None = field(default=None, init=False, repr=False)
+    _res_max: float = field(default=0.0, init=False, repr=False)
 
     @classmethod
     def fit(cls, train: np.ndarray) -> "AR1Model":
@@ -131,6 +134,16 @@ class AR1Model:
 
     def set_empirical_residuals(self, residuals: np.ndarray) -> None:
         self.residuals = residuals
+        flat = np.asarray(residuals, dtype=float).ravel()
+        if flat.size > 0:
+            z = flat / (float(np.std(flat)) + 1e-9)
+            self._sorted_z = np.sort(z)
+            self._prefix_z = np.concatenate([[0.0], np.cumsum(self._sorted_z)])
+            self._res_max = float(max(abs(self._sorted_z[0]), abs(self._sorted_z[-1])))
+        else:
+            self._sorted_z = None
+            self._prefix_z = None
+            self._res_max = 0.0
 
     def forecast_stats(self, xh: np.ndarray, ages: np.ndarray, h: int = 4) -> tuple[np.ndarray, np.ndarray]:
         """Predict mean and variance after `min(ages, h)` steps with last value `xh`."""
@@ -190,20 +203,46 @@ class AR1Model:
         return hit.mean(axis=0)
 
     def empirical_safety_prob(self, mu: np.ndarray, var: np.ndarray, *, safe_min: float, safe_max: float) -> np.ndarray:
-        if self.residuals is None:
-            std = np.sqrt(var) + 1e-9
-            z_lo = (safe_min - mu) / std
-            z_hi = (safe_max - mu) / std
+        mu = np.asarray(mu, dtype=float)
+        std = np.sqrt(np.maximum(np.asarray(var, dtype=float), 0.0)) + 1e-9
+        z_lo = (safe_min - mu) / std
+        z_hi = (safe_max - mu) / std
+        if self._sorted_z is None:
             cdf_lo = _norm_cdf(z_lo)
             cdf_hi = _norm_cdf(z_hi)
             return np.clip(cdf_lo + (1.0 - cdf_hi), 0.0, 1.0)
-        std = np.sqrt(var) + 1e-9
-        rng = np.random.default_rng(2026)
-        sample = rng.choice(self.residuals.flatten(), size=512, replace=True)
-        sample = sample / (np.std(sample) + 1e-9)
-        draws = mu[:, None] + std[:, None] * sample[None, :]
-        out = np.mean((draws < safe_min) | (draws > safe_max), axis=1)
-        return np.clip(out, 0.0, 1.0)
+        # Exact full-sample ECDF tail lookup (zero Monte Carlo variance, O(log M))
+        m = self._sorted_z.size
+        n_lo = np.searchsorted(self._sorted_z, z_lo, side="left")
+        n_hi = m - np.searchsorted(self._sorted_z, z_hi, side="right")
+        return np.clip((n_lo + n_hi) / float(m), 0.0, 1.0)
+
+    def empirical_expected_shortfall(self, mu: np.ndarray, var: np.ndarray, *, safe_min: float, safe_max: float) -> np.ndarray:
+        """Exact E[(X - safe_max)_+] + E[(safe_min - X)_+] under empirical residual ECDF."""
+        mu = np.asarray(mu, dtype=float)
+        std = np.sqrt(np.maximum(np.asarray(var, dtype=float), 0.0)) + 1e-9
+        if self._sorted_z is None or self._prefix_z is None:
+            z_hi = (mu - safe_max) / std
+            z_lo = (safe_min - mu) / std
+            phi_hi = np.exp(-0.5 * z_hi * z_hi) / np.sqrt(2.0 * np.pi)
+            phi_lo = np.exp(-0.5 * z_lo * z_lo) / np.sqrt(2.0 * np.pi)
+            es_hi = std * (phi_hi + z_hi * _norm_cdf(z_hi))
+            es_lo = std * (phi_lo + z_lo * _norm_cdf(z_lo))
+            return np.maximum(es_hi, 0.0) + np.maximum(es_lo, 0.0)
+        m = self._sorted_z.size
+        z_hi_thr = (safe_max - mu) / std
+        z_lo_thr = (safe_min - mu) / std
+        # Upper: E[(mu + std*Z - safe_max)_+] = std * (sum_{z > z_hi_thr} z - count * z_hi_thr) / m
+        idx_hi = np.searchsorted(self._sorted_z, z_hi_thr, side="right")
+        cnt_hi = m - idx_hi
+        sum_hi = self._prefix_z[m] - self._prefix_z[idx_hi]
+        es_hi = std * np.maximum(sum_hi - cnt_hi * z_hi_thr, 0.0) / float(m)
+        # Lower: E[(safe_min - mu - std*Z)_+] = std * (count * z_lo_thr - sum_{z < z_lo_thr} z) / m
+        idx_lo = np.searchsorted(self._sorted_z, z_lo_thr, side="left")
+        cnt_lo = idx_lo
+        sum_lo = self._prefix_z[idx_lo]
+        es_lo = std * np.maximum(cnt_lo * z_lo_thr - sum_lo, 0.0) / float(m)
+        return es_hi + es_lo
 
 
 @dataclass

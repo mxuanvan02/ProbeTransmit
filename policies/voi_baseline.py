@@ -55,7 +55,7 @@ class VoIProbe(Policy):
 
     name = "voi_probe"
 
-    def __init__(self, variant: str = "greedy", w_debt: float = 0.05, h: int = 4):
+    def __init__(self, variant: str = "greedy", w_debt: float = 0.05, h: int = 0):
         assert variant in {"greedy", "debt"}
         self.variant = variant
         self.w_debt = float(w_debt)
@@ -65,7 +65,8 @@ class VoIProbe(Policy):
         b = min(state.b_probe, state.n)
         if b <= 0:
             return np.empty(0, dtype=int)
-        _, var = state.ar.forecast_stats(state.xh, state.age, h=self.h)
+        h_eff = self.h if self.h > 0 else max(int(state.age.max()), 1)
+        _, var = state.ar.forecast_stats(state.xh, state.age, h=h_eff)
         voi = np.maximum(var - _SIGMA_NOISE2, 0.0)
         if self.variant == "debt":
             debt = service_debt(
@@ -83,7 +84,7 @@ class VoIPayload:
 
     name = "voi_payload"
 
-    def __init__(self, variant: str = "greedy", w_debt: float = 0.05, h: int = 4):
+    def __init__(self, variant: str = "greedy", w_debt: float = 0.05, h: int = 0):
         assert variant in {"greedy", "debt"}
         self.variant = variant
         self.w_debt = float(w_debt)
@@ -94,7 +95,8 @@ class VoIPayload:
         b = min(state.b_payload, state.n)
         if b <= 0:
             return np.empty(0, dtype=int)
-        _, var = state.ar.forecast_stats(state.xh, state.age, h=self.h)
+        h_eff = self.h if self.h > 0 else max(int(state.age.max()), 1)
+        _, var = state.ar.forecast_stats(state.xh, state.age, h=h_eff)
         # Probed loops have revealed information: their remaining uncertainty is
         # the measurement floor, but the VALUE of transmitting them is the gap
         # between revealed metadata and held estimate (what payload would fix).

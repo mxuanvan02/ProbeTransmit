@@ -116,31 +116,28 @@ class WhittleProbe(Policy):
 
     name = "whittle_probe"
 
-    def __init__(self, h: int = 4):
+    def __init__(self, h: int = 0):
         self.h = int(h)
 
     def select_probe(self, state: SchedulerState) -> np.ndarray:
-        mu, var = state.ar.forecast_stats(state.xh, state.age, h=self.h)
+        h_eff = self.h if self.h > 0 else max(int(state.age.max()), 1)
+        mu, var = state.ar.forecast_stats(state.xh, state.age, h=h_eff)
         idx = _whittle_index(state, mu, var)
         return topk(idx, min(state.b_probe, state.n))
 
 
 class WhittlePayload:
-    """Payload stage: rank by Whittle index over probed metadata / belief.
-
-    Mirrors the DebtAwarePayload interface (``select``) so it slots into
-    :class:`TwoStagePolicy`, but uses NO service debt -- a pure Whittle ranking
-    on the post-probe state estimate.
-    """
+    """Payload stage: rank by Whittle index over probed metadata / belief."""
 
     name = "whittle_payload"
 
-    def __init__(self, h: int = 4):
+    def __init__(self, h: int = 0):
         self.h = int(h)
 
     def select(self, state: SchedulerState, probe_set: np.ndarray,
                metadata: np.ndarray, mask: np.ndarray) -> np.ndarray:
-        mu, var = state.ar.forecast_stats(state.xh, state.age, h=self.h)
+        h_eff = self.h if self.h > 0 else max(int(state.age.max()), 1)
+        mu, var = state.ar.forecast_stats(state.xh, state.age, h=h_eff)
         # Use revealed metadata where probed, else belief mean.
         est = np.where(mask, metadata, mu)
         # Probed nodes have collapsed uncertainty; reflect that in the index.

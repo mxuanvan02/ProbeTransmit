@@ -61,7 +61,8 @@ def main() -> int:
         b_payload=3,
         metadata_noise=0.05,
         metadata_loss=0.0,
-        debt_mode="bounded",
+        debt_mode="accumulating",
+        grace_mult=2.0,
     )
     checks = {
         "imports": True,

@@ -72,13 +72,20 @@ from math import erf, sqrt  # noqa: E402
 
 
 def _empirical_pvio(node_params: dict, mu: float, sigma2: float) -> float:
-    """P(state outside [SAFE_MIN, SAFE_MAX]) for belief N(mu, sigma2).
+    """P(state outside [SAFE_MIN, SAFE_MAX]) for belief (mu, sigma2).
 
-    Uses a Gaussian tail (closed form) so the per-node belief-MDP value
-    iteration is fast and deterministic. This matches the AR(1) Gaussian
-    forecast model; the simulator's empirical-residual mixture is used only at
-    evaluation time, not inside the per-node MDP solve.
+    Uses the fitted empirical residual ECDF when available (matching deployed
+    CAW-VoU), falling back to a Gaussian tail in standalone unit tests.
     """
+    ar_model = node_params.get("ar_model")
+    if ar_model is not None:
+        val = ar_model.empirical_safety_prob(
+            np.array([mu], dtype=float),
+            np.array([max(sigma2, 1e-12)], dtype=float),
+            safe_min=safety.SAFE_MIN,
+            safe_max=safety.SAFE_MAX,
+        )
+        return float(val[0])
     sd = sqrt(max(sigma2, 1e-12))
     z_lo = (safety.SAFE_MIN - mu) / (sd * sqrt(2.0))
     z_hi = (safety.SAFE_MAX - mu) / (sd * sqrt(2.0))
@@ -116,27 +123,30 @@ class WhittleExact:
 
     # -- belief grid (discretised posterior variance) ----------------------- #
     def _discretize_belief(self, n_points: int = 20) -> np.ndarray:
-        """Discretise the belief state (posterior variance sigma2).
+        """Default reference belief grid across decades of posterior variance."""
+        return np.geomspace(1e-4, 4.0, n_points)
 
-        Grid spans from the metadata-noise floor (a freshly probed node) up to
-        a generous upper bound on the AR(1) stationary forecast variance for
-        greenhouse temperature (degrees^2). Value iteration interpolates on it.
-        """
-        lo = max(self.sigma_meta_var, 1e-3)
-        return np.linspace(lo, 4.0, n_points)
+    def _node_grid(self, node_params: dict) -> np.ndarray:
+        """Adaptive per-node log-spaced grid spanning posterior uncertainty."""
+        innov_var = max(float(node_params["innov_var"]), 1e-9)
+        sigma2 = max(float(node_params["sigma2"]), 1e-9)
+        var_cap = max(float(node_params["var_cap"]), innov_var * 1.5, 1e-5)
+        post_lo = (sigma2 * self.sigma_meta_var) / max(sigma2 + self.sigma_meta_var, 1e-12)
+        lo = max(min(innov_var * 0.25, post_lo, sigma2 * 0.5), 1e-6)
+        hi = max(var_cap, sigma2 * 1.05, lo * 10.0)
+        return np.geomspace(lo, hi, self.n_grid)
 
     # -- belief dynamics ---------------------------------------------------- #
     def _belief_update(self, sigma2: float, probe: bool,
                        alpha: float, innov_var: float,
                        var_cap: float) -> float:
-        """Gaussian belief update for one step.
+        """Gaussian/Kalman belief update for one step.
 
-        probe   -> observation collapses uncertainty to the metadata floor.
-        no-probe-> one AR(1) variance-growth step, saturating at ``var_cap``
-                   (the node's stationary forecast variance).
+        probe   -> scalar Kalman posterior contraction (always <= prior sigma2).
+        no-probe-> one AR(1) variance-growth step, saturating at ``var_cap``.
         """
         if probe:
-            return self.sigma_meta_var
+            return float((sigma2 * self.sigma_meta_var) / max(sigma2 + self.sigma_meta_var, 1e-12))
         nxt = (alpha ** 2) * sigma2 + innov_var
         return float(min(nxt, var_cap))
 
@@ -161,87 +171,84 @@ class WhittleExact:
         p_vio = _empirical_pvio(node_params, mu, sigma2)
         return float(track + lam_safety * p_vio * xh_safe)
 
-    # -- per-node belief-MDP value iteration -------------------------------- #
-    def _value_iteration(self, node_params: dict, lam: float):
-        """Solve the per-node belief-MDP with subsidy ``lam``.
+    @staticmethod
+    def _prep_interp(grid: np.ndarray, targets: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        targets = np.clip(targets, grid[0], grid[-1])
+        hi = np.clip(np.searchsorted(grid, targets, side="right"), 1, len(grid) - 1)
+        lo = hi - 1
+        denom = np.maximum(grid[hi] - grid[lo], 1e-18)
+        w = (targets - grid[lo]) / denom
+        return lo, hi, w
 
-        Returns ``(V, Qp, Qn)`` where ``V`` is the optimal value on the belief
-        grid and ``Qp``/``Qn`` are the probe / no-probe action values on the
-        grid. We MINIMISE discounted cost; probing earns subsidy ``lam`` (i.e.
-        cost reduced by ``lam``), which is the standard restless-bandit
-        the standard restless-bandit passive-subsidy convention applied to a
-        cost objective. The subsidy is attached to the PASSIVE (no-probe)
-        action: taking no-probe earns ``lam`` (its cost is reduced by ``lam``).
-        A higher indifference subsidy ``lam*`` therefore means the node is more
-        eager to be probed -> a higher Whittle index.
-        """
-        grid = self.belief_grid
-        alpha = node_params["alpha"]
-        innov_var = node_params["innov_var"]
-        var_cap = node_params["var_cap"]
-        g = self.gamma
-
-        V = np.zeros(len(grid))
-        Qp = np.zeros(len(grid))
-        Qn = np.zeros(len(grid))
-        for _ in range(self.vi_max_iter):
-            V_new = np.empty_like(V)
-            for i, s in enumerate(grid):
-                c = self._vou_cost(node_params, s)
-                # Probe (active): pay cost c, belief collapses to meta floor.
-                s_p = self._belief_update(s, True, alpha, innov_var, var_cap)
-                qp = c + g * self._interp_value(V, grid, s_p)
-                # No-probe (passive): pay cost c, collect subsidy lam, belief
-                # grows.
-                s_n = self._belief_update(s, False, alpha, innov_var, var_cap)
-                qn = (c - lam) + g * self._interp_value(V, grid, s_n)
-                Qp[i] = qp
-                Qn[i] = qn
-                V_new[i] = min(qp, qn)  # minimise cost
-            if np.max(np.abs(V_new - V)) < self.vi_tol:
-                V = V_new
-                break
-            V = V_new
-        return V, Qp, Qn
-
-    def _q_diff_at(self, node_params: dict, lam: float) -> float:
-        """Q_probe - Q_noprobe at the node's CURRENT belief, for subsidy lam.
-
-        With a passive subsidy and a cost objective, raising ``lam`` makes
-        no-probe cheaper (Q_noprobe decreases), so ``Q_probe - Q_noprobe`` is
-        monotone increasing in ``lam`` -> a unique indifference root exists in
-        a bracket where the sign changes. The Whittle index is that root.
-        """
-        V, _, _ = self._value_iteration(node_params, lam)
-        grid = self.belief_grid
-        alpha = node_params["alpha"]
-        innov_var = node_params["innov_var"]
-        var_cap = node_params["var_cap"]
+    def _prepare_node_mdp(self, node_params: dict) -> dict:
+        grid = self._node_grid(node_params)
+        alpha = float(node_params["alpha"])
+        innov_var = float(node_params["innov_var"])
+        var_cap = float(node_params["var_cap"])
+        costs = np.array([self._vou_cost(node_params, float(s)) for s in grid], dtype=float)
+        sp_targets = np.array([self._belief_update(float(s), True, alpha, innov_var, var_cap) for s in grid])
+        sn_targets = np.array([self._belief_update(float(s), False, alpha, innov_var, var_cap) for s in grid])
+        ip_lo, ip_hi, wp = self._prep_interp(grid, sp_targets)
+        in_lo, in_hi, wn = self._prep_interp(grid, sn_targets)
         s0 = float(node_params["sigma2"])
-        c = self._vou_cost(node_params, s0)
-        s_p = self._belief_update(s0, True, alpha, innov_var, var_cap)
-        s_n = self._belief_update(s0, False, alpha, innov_var, var_cap)
-        qp = c + self.gamma * self._interp_value(V, grid, s_p)
-        qn = (c - lam) + self.gamma * self._interp_value(V, grid, s_n)
+        c0 = self._vou_cost(node_params, s0)
+        s0_p = self._belief_update(s0, True, alpha, innov_var, var_cap)
+        s0_n = self._belief_update(s0, False, alpha, innov_var, var_cap)
+        return {
+            "grid": grid, "costs": costs,
+            "ip_lo": ip_lo, "ip_hi": ip_hi, "wp": wp,
+            "in_lo": in_lo, "in_hi": in_hi, "wn": wn,
+            "c0": c0, "s0_p": s0_p, "s0_n": s0_n,
+        }
+
+    # -- per-node belief-MDP value iteration -------------------------------- #
+    def _value_iteration_precomp(self, prep: dict, lam: float) -> np.ndarray:
+        costs = prep["costs"]
+        ip_lo, ip_hi, wp = prep["ip_lo"], prep["ip_hi"], prep["wp"]
+        in_lo, in_hi, wn = prep["in_lo"], prep["in_hi"], prep["wn"]
+        g = self.gamma
+        V = np.zeros_like(costs)
+        c_noprobe = costs - lam
+        for _ in range(self.vi_max_iter):
+            vp = V[ip_lo] + wp * (V[ip_hi] - V[ip_lo])
+            vn = V[in_lo] + wn * (V[in_hi] - V[in_lo])
+            qp = costs + g * vp
+            qn = c_noprobe + g * vn
+            V_new = np.minimum(qp, qn)
+            if np.max(np.abs(V_new - V)) < self.vi_tol:
+                return V_new
+            V = V_new
+        return V
+
+    def _value_iteration(self, node_params: dict, lam: float):
+        prep = self._prepare_node_mdp(node_params)
+        V = self._value_iteration_precomp(prep, lam)
+        qp = prep["costs"] + self.gamma * (V[prep["ip_lo"]] + prep["wp"] * (V[prep["ip_hi"]] - V[prep["ip_lo"]]))
+        qn = (prep["costs"] - lam) + self.gamma * (V[prep["in_lo"]] + prep["wn"] * (V[prep["in_hi"]] - V[prep["in_lo"]]))
+        return V, qp, qn
+
+    def _q_diff_at_precomp(self, prep: dict, lam: float) -> float:
+        V = self._value_iteration_precomp(prep, lam)
+        grid = prep["grid"]
+        qp = prep["c0"] + self.gamma * self._interp_value(V, grid, prep["s0_p"])
+        qn = (prep["c0"] - lam) + self.gamma * self._interp_value(V, grid, prep["s0_n"])
         return float(qp - qn)
 
-    def whittle_index(self, node_id: int, node_params: dict) -> float:
-        """Whittle index = subsidy lam* making the node indifferent.
+    def _q_diff_at(self, node_params: dict, lam: float) -> float:
+        """Q_probe - Q_noprobe at the node's CURRENT belief, for subsidy lam."""
+        return self._q_diff_at_precomp(self._prepare_node_mdp(node_params), lam)
 
-        We root-find ``q_diff(lam) = 0``. Because q_diff is decreasing in lam,
-        a sign change brackets the root. If no bracket is found within the
-        search range, we fall back to the bracket endpoint with the smaller
-        |q_diff| (clamped index), which keeps ranking sensible.
-        """
+    def whittle_index(self, node_id: int, node_params: dict) -> float:
+        """Whittle index = subsidy lam* making the node indifferent."""
+        prep = self._prepare_node_mdp(node_params)
         lo, hi = -20.0, 20.0
-        f = lambda lam: self._q_diff_at(node_params, lam)
+        f = lambda lam: self._q_diff_at_precomp(prep, lam)
         f_lo, f_hi = f(lo), f(hi)
         if f_lo == 0.0:
             return lo
         if f_hi == 0.0:
             return hi
         if np.sign(f_lo) == np.sign(f_hi):
-            # No sign change in range: clamp to the more-probe-favoring side.
             return hi if abs(f_hi) < abs(f_lo) else lo
         if _HAVE_SCIPY:
             try:
@@ -249,7 +256,6 @@ class WhittleExact:
                                     xtol=1e-3, rtol=1e-3))
             except Exception:
                 pass
-        # Manual bisection fallback.
         for _ in range(self.brent_iter):
             mid = 0.5 * (lo + hi)
             fm = f(mid)
@@ -280,17 +286,16 @@ class WhittleExact:
 def _node_params_from_state(state: SchedulerState, lambda_safety: float,
                             h: int) -> list[dict]:
     """Build per-node belief-MDP parameters from the scheduler state."""
-    mu, var = state.ar.forecast_stats(state.xh, state.age, h=h)
+    h_eff = int(h) if int(h) > 0 else max(int(state.age.max()), 1)
+    mu, var = state.ar.forecast_stats(state.xh, state.age, h=h_eff)
     var = np.maximum(var, 1e-12)
     track = (mu - state.xh) ** 2 / (safety.RANGE ** 2)
     xh_safe = ((state.xh >= safety.SAFE_MIN) &
                (state.xh <= safety.SAFE_MAX)).astype(float)
     alpha = state.ar.alpha
     sigma = state.ar.sigma
-    # Stationary forecast variance cap: sigma^2 / (1 - alpha^2) (geometric sum),
-    # guarded for |alpha| ~ 1.
     denom = np.maximum(1.0 - alpha ** 2, 1e-3)
-    var_cap = np.minimum(sigma ** 2 / denom, 4.0)
+    var_cap = np.maximum(np.minimum(sigma ** 2 / denom, 10.0), var * 1.1)
     params = []
     for i in range(state.n):
         params.append({
@@ -301,23 +306,18 @@ def _node_params_from_state(state: SchedulerState, lambda_safety: float,
             "lambda_safety": float(lambda_safety),
             "alpha": float(alpha[i]),
             "innov_var": float(sigma[i] ** 2),
-            "var_cap": float(max(var_cap[i], var[i], 1e-3)),
+            "var_cap": float(max(var_cap[i], var[i] * 1.1, 1e-5)),
+            "ar_model": state.ar,
         })
     return params
 
 
 class WhittleExactProbe(Policy):
-    """Probe stage: activate top-B_probe nodes by EXACT Whittle index.
-
-    Each step solves a per-node belief-MDP (value iteration) inside a 1-D
-    root find for the indifference subsidy. This is deliberately the
-    expensive, principled reference. ``n_grid`` and ``vi_max_iter`` trade
-    accuracy for runtime; defaults are chosen to stay tractable on N=30.
-    """
+    """Probe stage: activate top-B_probe nodes by EXACT Whittle index."""
 
     name = "whittle_exact_probe"
 
-    def __init__(self, lambda_safety: float = 6.0, h: int = 4,
+    def __init__(self, lambda_safety: float = 6.0, h: int = 0,
                  gamma: float = 0.95, n_grid: int = 20,
                  sigma_meta: float = 0.25, vi_max_iter: int = 60):
         self.lambda_safety = float(lambda_safety)
@@ -341,22 +341,16 @@ class WhittleExactProbe(Policy):
         engine = self._ensure_engine(state)
         params = _node_params_from_state(state, self.lambda_safety, self.h)
         idx = engine.indices_from_params(params)
-        # Channel scaling keeps the comparison aligned with VoU/CAW-VoU.
         p_succ = np.clip(predict_success_vec(state.pi_bad, state.channel), 0.25, 1.0)
-        return topk(p_succ * idx, min(state.b_probe, state.n))
+        return topk(p_succ * idx, min(state.b_probe, state.n), tie_breaker=state.probe_service_age)
 
 
 class WhittleExactPayload:
-    """Payload stage matching the DebtAwarePayload interface.
-
-    Ranks loops by post-probe Whittle index over the revealed metadata /
-    belief, with NO service debt -- a pure exact-Whittle ranking. Probed
-    loops have collapsed uncertainty (metadata floor).
-    """
+    """Payload stage ranked by exact belief-MDP Whittle index."""
 
     name = "whittle_exact_payload"
 
-    def __init__(self, lambda_safety: float = 6.0, h: int = 4,
+    def __init__(self, lambda_safety: float = 6.0, h: int = 0,
                  gamma: float = 0.95, n_grid: int = 20,
                  sigma_meta: float = 0.25, vi_max_iter: int = 60):
         self._probe = WhittleExactProbe(lambda_safety, h, gamma, n_grid,
@@ -367,15 +361,16 @@ class WhittleExactPayload:
         engine = self._probe._ensure_engine(state)
         params = _node_params_from_state(state, self._probe.lambda_safety,
                                          self._probe.h)
-        # Inject revealed metadata: probed loops get exact mean + collapsed var.
+        sm2 = float(self._probe.sigma_meta ** 2)
         for i in range(state.n):
             if mask[i]:
+                s2 = params[i]["sigma2"]
                 params[i]["mu"] = float(metadata[i])
-                params[i]["sigma2"] = float(self._probe.sigma_meta ** 2)
+                params[i]["sigma2"] = float((s2 * sm2) / max(s2 + sm2, 1e-12))
                 params[i]["track"] = float(
                     (metadata[i] - state.xh[i]) ** 2 / (safety.RANGE ** 2))
         idx = engine.indices_from_params(params)
-        return topk(idx, min(state.b_payload, state.n))
+        return topk(idx, min(state.b_payload, state.n), tie_breaker=state.payload_service_age)
 
 
 # --------------------------------------------------------------------------- #

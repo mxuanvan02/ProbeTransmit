@@ -63,3 +63,51 @@ def select_starts(total_steps: int, window: int, n_windows: int) -> list[int]:
     rng = np.random.default_rng(2026)
     starts = sorted(int(s) for s in rng.choice(total_steps - window - 1, size=n_windows, replace=False))
     return starts
+
+
+def select_heldout_starts(
+    total_steps: int,
+    start_min: int,
+    window: int,
+    n_windows: int,
+    seed: int = 2026,
+) -> list[int]:
+    """Select paired evaluation window starts strictly at or after ``start_min``."""
+    max_start = total_steps - window - 1
+    if max_start <= start_min:
+        raise ValueError(f"Insufficient held-out length: start_min={start_min}, max_start={max_start}")
+    pool = np.arange(start_min, max_start + 1)
+    if len(pool) < n_windows:
+        raise ValueError(f"Requested {n_windows} windows from pool size {len(pool)}")
+    rng = np.random.default_rng(seed)
+    starts = sorted(int(s) for s in rng.choice(pool, size=n_windows, replace=False))
+    return starts
+
+
+def select_nonoverlapping_heldout_starts(
+    total_steps: int,
+    start_min: int,
+    window: int,
+    n_windows: int,
+) -> list[int]:
+    """Select strictly non-overlapping windows of length ``window`` in [start_min, total_steps)."""
+    avail = total_steps - start_min
+    stride = avail // n_windows
+    if stride < window:
+        raise ValueError(
+            f"Cannot fit {n_windows} non-overlapping windows of len {window} in [{start_min}, {total_steps})"
+        )
+    return [int(start_min + i * stride) for i in range(n_windows)]
+
+
+def select_spaced_heldout_starts(
+    total_steps: int,
+    start_min: int,
+    window: int,
+    n_windows: int,
+) -> list[int]:
+    """Select evenly spaced deterministic window starts in [start_min, total_steps - window)."""
+    max_start = total_steps - window - 1
+    if max_start <= start_min:
+        raise ValueError(f"Insufficient length: start_min={start_min}, max_start={max_start}")
+    return [int(round(s)) for s in np.linspace(start_min, max_start, n_windows)]

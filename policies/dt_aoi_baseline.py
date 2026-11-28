@@ -1,37 +1,33 @@
-"""Digital-Twin + Age-of-Information (DT+AoI) baseline for probe-then-transmit.
+"""Drift-Aware Age-of-Information (Drift-AoI) baseline for probe-then-transmit.
 
-This baseline operationalizes the digital-twin synchronization line of recent
-work (Guo et al. 2024, "Age-of-Information and Energy Optimization in Digital
-Twin Edge Networks"; Cosandal & Ulukus 2026, "Age of Staleness"). The gateway
-holds a per-sensor digital twin ``xh_i`` (the AR(1) predictive replica) and the
-scheduler synchronizes the twins that are **stale and have drifted**, weighted
-by channel quality so a sync only counts if the payload is likely to land.
+This baseline adapts edge-state synchronization scheduling (Guo et al.,
+"Age-of-Information and Energy Optimization in Digital Twin Edge Networks,"
+Proc. IEEE GLOBECOM, 2024, pp. 3194-3200). The gateway maintains a per-sensor
+AR(1) predictive replica ``xh_i`` and prioritizes sensors that are **stale and
+have drifted**, weighted by channel quality so scarce slots target links likely
+to succeed.
 
-Twin-sync index (channel-aware AoI of the twin, *no* threshold term):
+Drift-AoI index (channel-aware AoI and forecast drift, *no* threshold term):
 
-    DT_i = p_succ_i * age_i * (1 + kappa * drift_i)
+    DriftAoI_i = p_succ_i * age_i * (1 + kappa * drift_i)
 
 where
-  - ``age_i``  : Age-of-Information of twin i (steps since last sync) -> the AoI
-                 freshness driver, the core of the DT+AoI line.
-  - ``drift_i``: |mu_i - xh_i| / RANGE, the expected divergence between the twin
-                 and its physical counterpart under the AR(1) forecast -> the
-                 "twin fidelity gap" / age-of-staleness signal.
-  - ``p_succ_i``: predictive channel-success probability (same per-arm belief
-                 filter CAW-VoU uses), so scarce slots are not wasted on twins
-                 whose link is deep-fading.
-  - ``kappa``  : weight on drift relative to pure age (default 1.0).
+  - ``age_i``    : Age-of-Information of replica i (steps since last sync).
+  - ``drift_i``  : |mu_i - xh_i| / RANGE, normalized expected divergence between
+                   the replica and the AR(1) forecast.
+  - ``p_succ_i`` : predictive channel-success probability (same per-arm belief
+                   filter used by CAW-VoU).
+  - ``kappa``    : weight on drift relative to pure age (default 1.0).
 
-Crucially this rule is **threshold-agnostic**: it never consults the safety
-boundary. It is the strongest modern freshness-and-fidelity DT baseline we can
-build *without* CAW-VoU's threshold-aware VoU term, which is exactly the
-comparison of interest -- it isolates the value of the threshold term.
+This rule is **threshold-agnostic** and serves as the strongest freshness-and-
+fidelity baseline without CAW-VoU's threshold-aware VoU term, isolating the
+contribution of the threshold-exit term.
 
-Two variants
-------------
-1. ``greedy`` (DT+AoI)     : pure channel-aware twin-AoI ranking.
-2. ``debt``   (DT+AoI+debt): adds the same w_debt=0.05 fairness floor used by
-                             CAW-VoU so quiet twins are not permanently starved.
+Two variants (runtime labels ``DT+AoI`` and ``DT+AoI+debt`` kept for CSV parity)
+--------------------------------------------------------------------------------
+1. ``greedy`` (``Drift-AoI``)     : pure channel-aware AoI-drift ranking.
+2. ``debt``   (``Drift-AoI+debt``): adds the same w_debt=0.05 fairness floor used
+                                    by CAW-VoU so quiet sensors are not starved.
 """
 from __future__ import annotations
 

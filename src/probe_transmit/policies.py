@@ -39,15 +39,11 @@ class SchedulerState:
     last_metadata_age: np.ndarray
     extras: dict = field(default_factory=dict)
     # --- fairness debt model ---------------------------------------------
-    # "bounded":      deployed normalized deficit service_debt() in [0,1] (default,
-    #                 backward compatible). Soft fairness, no hard starvation bound.
-    # "accumulating": age-of-service surrogate analyzed in Theorem 1 (05_theory.tex).
-    #                 Grows without bound while a node waits, so it carries the hard
-    #                 closed-form starvation deadline. Normalized by the target share
-    #                 (age * B/N) so it lives on the same ~[0,1] scale as the bounded
-    #                 deficit; this is an exact reparametrization w' = w*(B/N) of the
-    #                 theorem rule and leaves the hard bound valid.
-    debt_mode: str = "bounded"
+    # "accumulating": validation-calibrated grace-period accumulating debt (default,
+    #                 analyzed directly in Theorem 2 / 05_theory.tex).
+    # "bounded":      normalized deficit service_debt() in [0,1] (ablation).
+    debt_mode: str = "accumulating"
+    grace_mult: float = 2.0
     probe_service_age: np.ndarray | None = None
     payload_service_age: np.ndarray | None = None
 
@@ -61,10 +57,9 @@ class SchedulerState:
         """Return the per-node fairness debt vector for the requested stage,
         dispatching on :attr:`debt_mode`.
 
-        - ``bounded``      -> :func:`service_debt` (deployed deficit, in [0,1]).
-        - ``accumulating`` -> :func:`accumulating_debt` (age-of-service surrogate
-          from Theorem 1), normalized by the target share so its scale matches
-          the bounded deficit and the existing ``w_debt`` weights stay meaningful.
+        - ``accumulating`` -> :func:`accumulating_debt` (canonical grace-period
+          service-age debt from Theorem 2), normalized by the target share.
+        - ``bounded``      -> :func:`service_debt` (ablation deficit in [0, 1]).
         """
         if stage == "probe":
             counts, total = self.probe_counts, self.total_probe_choices
@@ -79,36 +74,41 @@ class SchedulerState:
         if self.debt_mode == "accumulating":
             if age is None:
                 age = np.zeros(self.n, dtype=float)
-            return accumulating_debt(age, share)
+            return accumulating_debt(age, share, grace_mult=self.grace_mult)
         return service_debt(counts, total, share)
 
 
 # ---------------- shared scoring primitives ----------------------------------
 
-def service_debt(counts: np.ndarray, total_choices: int, target_share: float) -> np.ndarray:
-    if total_choices <= 0 or target_share <= 0:
+def service_debt(counts: np.ndarray, total_choices: int, target_share: float | None = None) -> np.ndarray:
+    """Normalized bounded service-share deficit in [0, 1].
+
+    Note: ``counts.sum() == total_choices`` (sum of selections across all N nodes
+    and slots), so each node's fair share of ``total_choices`` is ``1 / N``
+    (equivalently, comparing ``counts / slot_t`` against ``B / N`` gives
+    ``(B/N - counts/slot_t)/(B/N) = (1/N - counts/total_choices)/(1/N)``).
+    ``target_share`` is retained optionally for API compatibility.
+    """
+    n = max(len(counts), 1)
+    if total_choices <= 0:
         return np.zeros_like(counts, dtype=float)
+    fair_share = 1.0 / float(n)
     share = counts / max(total_choices, 1)
-    return np.maximum(target_share - share, 0.0) / max(target_share, 1e-9)
+    return np.maximum(fair_share - share, 0.0) / fair_share
 
 
-def accumulating_debt(service_age: np.ndarray, target_share: float) -> np.ndarray:
-    """Age-of-service fairness debt (the model analyzed in Theorem 1).
+def accumulating_debt(service_age: np.ndarray, target_share: float, grace_mult: float = 0.0) -> np.ndarray:
+    """Grace-period accumulating age-of-service fairness debt.
 
-    ``service_age[i]`` is the number of slots since node ``i`` was last served in
-    this stage (reset to 0 on service, +1 otherwise). Unlike the bounded deficit,
-    it grows without bound while a node waits, which is exactly what lets the
-    debt term eventually dominate any bounded urgency and yields the hard
-    closed-form starvation deadline of Theorem 1.
-
-    We multiply by ``target_share`` (= B/N) so a node served at the round-robin
-    rate sits near debt 1, matching the scale of :func:`service_debt`. This is a
-    pure reparametrization ``w' = w * target_share`` of the theorem's selection
-    rule and therefore preserves the bound (with ``w`` replaced by ``w'``).
+    Computes ``max(service_age - floor(grace_mult / target_share), 0) * target_share``.
+    When ``grace_mult == 0``, reduces to plain accumulating debt ``service_age * target_share``.
+    Preserves the closed-form hard deadline of Theorem 2 with offset ``tau_0``.
     """
     if target_share <= 0:
         return np.zeros_like(service_age, dtype=float)
-    return np.asarray(service_age, dtype=float) * target_share
+    tau_0 = float(int(np.floor(max(grace_mult, 0.0) / target_share)))
+    excess = np.maximum(np.asarray(service_age, dtype=float) - tau_0, 0.0)
+    return excess * target_share
 
 
 def gateway_pessimistic_value(state: SchedulerState) -> np.ndarray:
@@ -135,12 +135,8 @@ def metadata_safety_value(state: SchedulerState, metadata: np.ndarray, mask: np.
     mu, var = state.ar.forecast_stats(state.xh, state.age, h=4)
     proxy = np.where(mask, metadata, mu)
     cur, _, _ = safety.loss_terms(proxy, state.xh)
-    values = np.zeros(state.n)
-    for i in range(state.n):
-        cand = state.xh.copy()
-        cand[i] = proxy[i]
-        nxt, _, _ = safety.loss_terms(proxy, cand)
-        values[i] = float(np.sum(cur - nxt))
+    nxt, _, _ = safety.loss_terms(proxy, proxy)
+    values = cur - nxt
     if not mask.all():
         gw = gateway_pessimistic_value(state)
         values = values + np.where(mask, 0.0, 0.4 * safety.normalize_unit(gw))
@@ -166,10 +162,15 @@ class Policy:
         raise NotImplementedError
 
 
-def topk(scores: np.ndarray, k: int) -> np.ndarray:
+def topk(scores: np.ndarray, k: int, tie_breaker: np.ndarray | None = None) -> np.ndarray:
     if k <= 0:
         return np.empty(0, dtype=int)
-    return np.argsort(scores)[::-1][:k]
+    scores = np.asarray(scores, dtype=float)
+    if tie_breaker is None:
+        return np.argsort(scores)[::-1][:k]
+    tb = np.asarray(tie_breaker, dtype=float)
+    idx = np.lexsort((np.arange(len(scores)), -tb, -scores))
+    return idx[:k]
 
 
 # ---------------- baseline probe rules --------------------------------------
@@ -580,16 +581,25 @@ class ActiveProbe(Policy):
 class DebtAwarePayload:
     name = "debt_aware_payload"
 
-    def __init__(self, V: float = 1.0, w_residual: float = 0.10, w_probed_danger: float = 2.0):
-        self.V = V
-        self.w_residual = w_residual
-        self.w_probed_danger = w_probed_danger  # bonus for probed + near-threshold
+    def __init__(
+        self,
+        V: float = 1.0,
+        w_debt: float = 1.0,
+        w_residual: float = 0.10,
+        w_probed_danger: float = 2.0,
+        p_clip_min: float = 0.25,
+    ):
+        self.V = float(V)
+        self.w_debt = float(w_debt)
+        self.w_residual = float(w_residual)
+        self.w_probed_danger = float(w_probed_danger)  # bonus for probed + near-threshold
+        self.p_clip_min = float(p_clip_min)
 
     def select(self, state: SchedulerState, probe_set: np.ndarray, metadata: np.ndarray, mask: np.ndarray) -> np.ndarray:
         values = metadata_safety_value(state, metadata, mask)
         debt = state.fairness_debt("payload")
-        reliability = np.clip(predict_success_vec(state.pi_bad, state.channel), 0.25, 1.0)
-        score = reliability * self.V * safety.normalize_unit(values) + debt
+        reliability = np.clip(predict_success_vec(state.pi_bad, state.channel), self.p_clip_min, 1.0)
+        score = reliability * self.V * safety.normalize_unit(values) + self.w_debt * debt
         residual = safety.normalize_unit(((metadata - state.xh) / safety.RANGE) ** 2)
         score = score - self.w_residual * residual
         # KEY FIX: strongly prioritize probed sensors that reveal danger (near/beyond threshold)
@@ -597,7 +607,7 @@ class DebtAwarePayload:
         danger = safety.margin_to_safety(metadata)  # 1.0 = at threshold, 0.0 = safe
         probed_danger_bonus = mask.astype(float) * danger * self.w_probed_danger
         score = score + probed_danger_bonus
-        return topk(score, min(state.b_payload, state.n))
+        return topk(score, min(state.b_payload, state.n), tie_breaker=state.payload_service_age)
 
 
 class ConstrainedAdaptiveGreedyPayload:

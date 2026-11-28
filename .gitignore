@@ -8,8 +8,10 @@ venv/
 *.log
 _build/
 
-# --- Throwaway experiments / spikes (not part of the released method) ---
+# --- Throwaway experiments / local-only revision checks ---
 scripts/spike_*.py
+scripts/diag_variant_selection.py
+scripts/verify_all_numbers.py
 
 # --- Internal backups / working copies ---
 _backups/
@@ -17,15 +19,30 @@ _backups/
 *_OLD_*.csv
 *_OLD_*.npy
 
-# --- Generated results: regenerate by running the scripts (not shipped) ---
-# The repository ships code + source data only; all results below are produced
-# by re-running the scripts, so readers reproduce them rather than trust ours.
-docs/
+# --- Generated intermediate artifacts ---
 reports/
 figures/
 outputs/
 data/processed/
 data/interim/
+
+# --- Processed result tables: ship only compact summary CSVs cited in the manuscript ---
+docs/*
+!docs/exp1_cross_dataset_summary.csv
+!docs/exp1_intel_danger_ablation.csv
+!docs/exp1_intel_exogenous_excursion_summary.csv
+!docs/exp1_intel_sota_summary.csv
+!docs/exp1_singlethread_runtime.csv
+!docs/exp2_scalability_summary.csv
+!docs/exp2_sensitivity_summary.csv
+!docs/exp3a_intel_connectivity_summary.csv
+!docs/exp3b_correlated_fading_summary.csv
+!docs/exp4_volatile_summary.csv
+!docs/exp5_energy_pareto.csv
+!docs/theory_debt_intel.csv
+!docs/theory_debt_prop3.csv
+!docs/theory_debt_theorem2.csv
+!docs/theory_two_stage_bridge.csv
 
 # --- Internal drafts / planning notes (not for public release) ---
 *_draft*.md

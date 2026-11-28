@@ -7,25 +7,28 @@ NOT claim to reproduce the authors' exact numbers or experimental setup.
 
 Implemented (all pure index policies, no training, runnable in-harness):
 
-1. OnlineWhittle  -- Online Whittle Index Policy for fair+efficient sensor
-   scheduling (Fair and Efficient Scheduling for Sensor Networks via Online
-   Whittle Index Policy, arXiv:2605.08674, 2026). Per-arm index increases with
+1. OnlineWhittle -- Online Whittle Index Policy for fair+efficient sensor
+   scheduling (Jonah et al., "Fair and Efficient Scheduling for Sensor Networks
+   via Online Whittle Index Policy," IEEE Access, vol. 14, pp. 98148-98163,
+   2026, doi:10.1109/ACCESS.2026.3705112). Per-arm index increases with
    estimation error (proxy: forecast variance / track gap) and with a fairness
    term driven by the long-run activation deficit; channel-weighted by p_succ.
 
 2. MultiChannelWhittle -- Whittle index for remote estimation of Gauss-Markov
-   processes over channels (Remote Estimation of Gauss-Markov Processes over
-   Multiple Channels: A Whittle Index Policy, arXiv:2305.04809, 2023). Index =
-   expected one-step error-variance reduction if served, scaled by per-arm
-   channel success probability -- the strongest "channel-aware" competitor since
-   it directly exploits the new per-arm channel belief.
+   processes over channels (Ornee & Sun, "Remote Estimation of Gauss-Markov
+   Processes over Multiple Channels: A Whittle Index Policy," IEEE/ACM Trans.
+   Netw., 2026, doi:10.1109/TON.2026.3706007). Index = expected one-step
+   error-variance reduction if served, scaled by per-arm channel success
+   probability -- the strongest "channel-aware" competitor since it directly
+   exploits the new per-arm channel belief.
 
-3. RiskAwareAoII -- Risk-Aware AoII-based scheduling (Risk-Aware AoII-Based
-   Scheduling with Hybrid Transmission for a Semi-Markov Source, arXiv:2606.11905,
-   2026). Index = AoII-style staleness weighted by a risk term = probability the
-   belief is in a danger band (threshold-crossing risk), the closest published
-   semantic competitor to VoU. Uses belief only (no genie), so it is a fair,
-   information-matched competitor to CAW-VoU.
+3. RiskAwareAoII -- Risk-Aware AoII-based scheduling (Sadeghi Vilni & Wichman,
+   "Risk-Aware AoII-Based Scheduling with Hybrid Transmission for a Semi-Markov
+   Source," IEEE Commun. Lett., vol. 30, pp. 3174-3178, 2026,
+   doi:10.1109/LCOMM.2026.3731655). Index = AoII-style staleness weighted by a
+   risk term = probability the belief is in a danger band (threshold-crossing
+   risk), the closest published semantic competitor to VoU. Uses belief only
+   (no genie), so it is a fair, information-matched competitor to CAW-VoU.
 
 Each builds a two-stage (probe + payload) policy mirroring its own score so the
 comparison is self-consistent (as AoII/MaxWeight/VoI baselines already are).
@@ -51,7 +54,11 @@ from probe_transmit.policies import (  # noqa: E402
     topk,
 )
 
-_H = 4
+_H = 0
+
+
+def _h_eff(h: int, state: SchedulerState) -> int:
+    return int(h) if int(h) > 0 else max(int(state.age.max()), 1)
 
 
 def _p_succ(state: SchedulerState) -> np.ndarray:
@@ -87,7 +94,7 @@ def _payload_debt(state: SchedulerState) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# 1. Online Whittle Index (arXiv:2605.08674, 2026)
+# 1. Online Whittle Index (Jonah et al., IEEE Access 2026)
 # ---------------------------------------------------------------------------
 class OnlineWhittleProbe(Policy):
     """Index ~ (forecast uncertainty + fairness deficit), channel-weighted."""
@@ -100,7 +107,7 @@ class OnlineWhittleProbe(Policy):
         self.gamma = float(gamma)
 
     def _index(self, state: SchedulerState, debt: np.ndarray) -> np.ndarray:
-        mu, var = state.ar.forecast_stats(state.xh, state.age, h=self.h)
+        mu, var = state.ar.forecast_stats(state.xh, state.age, h=_h_eff(self.h, state))
         # estimation-error proxy: predictive std (Gauss-Markov error growth)
         err = np.sqrt(np.maximum(var, 1e-12))
         # online Whittle index: marginal value of activation = error reduction
@@ -128,7 +135,7 @@ class OnlineWhittlePayload:
         b = min(state.b_payload, state.n)
         if b <= 0:
             return np.empty(0, dtype=int)
-        mu, var = state.ar.forecast_stats(state.xh, state.age, h=self.h)
+        mu, var = state.ar.forecast_stats(state.xh, state.age, h=_h_eff(self.h, state))
         err = np.sqrt(np.maximum(var, 1e-12))
         idx = err + self.w_fair * _payload_debt(state)
         # use probed info: if a probe revealed danger, bump it.
@@ -139,7 +146,7 @@ class OnlineWhittlePayload:
 
 
 # ---------------------------------------------------------------------------
-# 2. Multi-Channel Whittle for Gauss-Markov remote estimation (arXiv:2305.04809)
+# 2. Multi-Channel Whittle for Gauss-Markov remote estimation (Ornee & Sun, IEEE/ACM TON 2026)
 # ---------------------------------------------------------------------------
 class MultiChannelWhittleProbe(Policy):
     """Index = expected error-variance reduction * channel success prob."""
@@ -151,7 +158,7 @@ class MultiChannelWhittleProbe(Policy):
         self.gamma = float(gamma)
 
     def _index(self, state: SchedulerState) -> np.ndarray:
-        mu, var = state.ar.forecast_stats(state.xh, state.age, h=self.h)
+        mu, var = state.ar.forecast_stats(state.xh, state.age, h=_h_eff(self.h, state))
         # serving resets error to ~1-step noise; reduction ~ (var - sigma^2)_+
         sig2 = np.asarray(state.ar.sigma, dtype=float) ** 2
         reduction = np.maximum(var - sig2, 0.0)
@@ -176,7 +183,7 @@ class MultiChannelWhittlePayload:
         b = min(state.b_payload, state.n)
         if b <= 0:
             return np.empty(0, dtype=int)
-        mu, var = state.ar.forecast_stats(state.xh, state.age, h=self.h)
+        mu, var = state.ar.forecast_stats(state.xh, state.age, h=_h_eff(self.h, state))
         sig2 = np.asarray(state.ar.sigma, dtype=float) ** 2
         reduction = np.maximum(var - sig2, 0.0)
         danger = safety.margin_to_safety(np.where(mask, metadata, state.xh))
@@ -186,7 +193,7 @@ class MultiChannelWhittlePayload:
 
 
 # ---------------------------------------------------------------------------
-# 3. Risk-Aware AoII (arXiv:2606.11905, 2026) -- belief-only, no genie
+# 3. Risk-Aware AoII (Sadeghi Vilni & Wichman, IEEE Commun. Lett. 2026) -- belief-only, no genie
 # ---------------------------------------------------------------------------
 _BELIEF_AGE = "risk_aoii_age"
 
@@ -209,7 +216,7 @@ class RiskAwareAoIIProbe(Policy):
         self.h = int(h)
 
     def _index(self, state: SchedulerState, debt: np.ndarray) -> np.ndarray:
-        mu, var = state.ar.forecast_stats(state.xh, state.age, h=self.h)
+        mu, var = state.ar.forecast_stats(state.xh, state.age, h=_h_eff(self.h, state))
         risk = safety.margin_to_safety(mu)  # in [0,1], higher = closer to bound
         stale = np.asarray(state.age, dtype=float)
         idx = stale * risk + self.w_debt * debt
@@ -233,7 +240,7 @@ class RiskAwareAoIIPayload:
         b = min(state.b_payload, state.n)
         if b <= 0:
             return np.empty(0, dtype=int)
-        mu, var = state.ar.forecast_stats(state.xh, state.age, h=self.h)
+        mu, var = state.ar.forecast_stats(state.xh, state.age, h=_h_eff(self.h, state))
         risk = safety.margin_to_safety(np.where(mask, metadata, mu))
         stale = np.asarray(state.age, dtype=float)
         idx = stale * risk + self.w_debt * _payload_debt(state)
@@ -241,7 +248,7 @@ class RiskAwareAoIIPayload:
 
 
 # ---------------------------------------------------------------------------
-# 4. QAoI-Whittle: Age of Information AT QUERY (arXiv:2411.02108, 2024)
+# 4. QAoI-Whittle: Age of Information at Query (Liu & Chen, IEEE TCOMM 2025)
 # ---------------------------------------------------------------------------
 # Pull-based model: freshness matters only WHEN a query arrives. In a safety
 # monitor the implicit "query" is the need to know a sensor's state precisely
@@ -256,7 +263,7 @@ class QAoIWhittleProbe(Policy):
         self.h = int(h)
 
     def _index(self, state: SchedulerState) -> np.ndarray:
-        mu, _ = state.ar.forecast_stats(state.xh, state.age, h=self.h)
+        mu, _ = state.ar.forecast_stats(state.xh, state.age, h=_h_eff(self.h, state))
         q = _danger(state, mu)  # query probability proxy in [0,1]
         age = np.asarray(state.age, dtype=float)
         return _p_succ(state) * age * q
@@ -278,14 +285,14 @@ class QAoIWhittlePayload:
         b = min(state.b_payload, state.n)
         if b <= 0:
             return np.empty(0, dtype=int)
-        mu, _ = state.ar.forecast_stats(state.xh, state.age, h=self.h)
+        mu, _ = state.ar.forecast_stats(state.xh, state.age, h=_h_eff(self.h, state))
         q = safety.margin_to_safety(np.where(mask, metadata, mu))
         age = np.asarray(state.age, dtype=float)
         return topk(_p_succ(state) * age * q, b)
 
 
 # ---------------------------------------------------------------------------
-# 5. QVAoI: Query Version Age of Information (arXiv:2407.08587, 2024)
+# 5. QVAoI: Query Version Age of Information (Delfani & Pappas, IEEE TCOMM 2026)
 # ---------------------------------------------------------------------------
 # Version AoI counts how many source "versions" (meaningful changes) the
 # receiver is behind, evaluated at query. We proxy the version count by the
@@ -300,7 +307,7 @@ class QVAoIProbe(Policy):
         self.h = int(h)
 
     def _index(self, state: SchedulerState) -> np.ndarray:
-        mu, _ = state.ar.forecast_stats(state.xh, state.age, h=self.h)
+        mu, _ = state.ar.forecast_stats(state.xh, state.age, h=_h_eff(self.h, state))
         sig = np.asarray(state.ar.sigma, dtype=float) + 1e-9
         version_lag = np.abs(mu - state.xh) / sig
         q = _danger(state, mu)
@@ -323,7 +330,7 @@ class QVAoIPayload:
         b = min(state.b_payload, state.n)
         if b <= 0:
             return np.empty(0, dtype=int)
-        mu, _ = state.ar.forecast_stats(state.xh, state.age, h=self.h)
+        mu, _ = state.ar.forecast_stats(state.xh, state.age, h=_h_eff(self.h, state))
         sig = np.asarray(state.ar.sigma, dtype=float) + 1e-9
         ref = np.where(mask, metadata, mu)
         version_lag = np.abs(ref - state.xh) / sig
