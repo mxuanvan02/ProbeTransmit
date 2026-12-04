@@ -11,26 +11,30 @@ for path_entry in (ROOT / "src", ROOT / "scripts", ROOT):
     if str(path_entry) not in sys.path:
         sys.path.insert(0, str(path_entry))
 
-from new_algorithm import CorrVoUProbe  # noqa: E402
 from probe_transmit.channel import CHANNELS  # noqa: E402
 from probe_transmit.forecast import AR1Model  # noqa: E402
-from probe_transmit.policies import DebtAwarePayload, TwoStagePolicy, build  # noqa: E402
+from probe_transmit.policies import build, make_caw_vou_policy  # noqa: E402
 from probe_transmit.simulator import run_window  # noqa: E402
 from scripts.verify.probe_transmit_verify import make_panel  # noqa: E402
 
 
 EXPECTED_SUMMARY_CSVS = [
     "exp1_cross_dataset_summary.csv",
+    "exp1_intel_ablation_safeharbor.csv",
     "exp1_intel_danger_ablation.csv",
     "exp1_intel_exogenous_excursion_summary.csv",
     "exp1_intel_sota_summary.csv",
     "exp1_singlethread_runtime.csv",
+    "exp1_val_tuned_baselines.csv",
     "exp2_scalability_summary.csv",
     "exp2_sensitivity_summary.csv",
     "exp3a_intel_connectivity_summary.csv",
     "exp3b_correlated_fading_summary.csv",
     "exp4_volatile_summary.csv",
     "exp5_energy_pareto.csv",
+    "exp6_keti_ablation.csv",
+    "exp6_probe_loss_sweep.csv",
+    "exp6_student_t_heavy_tail.csv",
     "theory_debt_intel.csv",
     "theory_debt_prop3.csv",
     "theory_debt_theorem2.csv",
@@ -65,21 +69,18 @@ def test_canonical_accumulating_smoke() -> None:
 
 
 def test_caw_vou_ecdf_grace_smoke() -> None:
-    """Verify canonical CAW-VoU (pre-sorted ECDF + grace accumulating debt) runs cleanly."""
+    """Verify canonical Unified CAW-VoU v2 (multi-horizon ECDF + grace accumulating debt) runs cleanly."""
     data = make_panel()
     train = data[:80]
     ar = AR1Model.fit(train)
-    ar.set_empirical_residuals(train[1:] - (train[:-1] * ar.alpha + ar.beta))
-    policy = TwoStagePolicy(
-        "CAW-VoU",
-        CorrVoUProbe(
-            corr=None,
-            lambda_safety=6.0,
-            w_debt=0.05,
-            metadata_noise_std=0.25,
-            use_correlation_credit=False,
-        ),
-        DebtAwarePayload(V=1.0, w_debt=1.0),
+    ar.fit_empirical_residuals(train, h_max=4)
+    policy = make_caw_vou_policy(
+        label="CAW-VoU",
+        lambda_safety=6.0,
+        h=4,
+        w_debt_pr=0.05,
+        w_debt_pay=1.0,
+        metadata_noise_std=0.25,
     )
     result = run_window(
         data=data,

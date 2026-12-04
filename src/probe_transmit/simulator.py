@@ -46,6 +46,7 @@ def run_window(
     compute_diagnostics: bool = True,
 ) -> dict:
     rng = np.random.default_rng(seed)
+    meta_rng = np.random.default_rng(seed + 999999)
     n = data.shape[1]
     end = start + horizon
     xh = data[start].copy()
@@ -77,6 +78,9 @@ def run_window(
         grace_mult=grace_mult,
         probe_service_age=np.zeros(n, dtype=float),
         payload_service_age=np.zeros(n, dtype=float),
+        meta_rng=meta_rng,
+        belief_mu=data[start].copy(),
+        belief_var=np.zeros(n, dtype=float),
     )
     err_history = []
     losses = []
@@ -90,6 +94,10 @@ def run_window(
 
     for k in range(start + 1, end):
         x_true = data[k]
+        # Propagate decoupled gateway predictive belief one AR(1) step (never touches xh).
+        if state.belief_mu is not None and state.belief_var is not None and hasattr(ar, "alpha"):
+            state.belief_mu = ar.alpha * state.belief_mu + ar.beta
+            state.belief_var = (ar.alpha ** 2) * state.belief_var + ar.sigma ** 2
         # Advance stage service ages at the start of slot k (matching t - ell_i(t))
         if state.probe_service_age is not None and b_probe > 0:
             state.probe_service_age += 1.0
@@ -141,6 +149,9 @@ def run_window(
             payload_success_history.append(1)
             state.xh[i] = x_true[i]
             state.age[i] = 0
+            if state.belief_mu is not None and state.belief_var is not None:
+                state.belief_mu[i] = x_true[i]
+                state.belief_var[i] = 0.0
         # Record the misses among served sensors too (for success-rate metric).
         n_miss = int(served.sum()) - int(success_idx.size)
         payload_success_history.extend([0] * n_miss)

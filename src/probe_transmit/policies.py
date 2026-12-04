@@ -46,6 +46,9 @@ class SchedulerState:
     grace_mult: float = 2.0
     probe_service_age: np.ndarray | None = None
     payload_service_age: np.ndarray | None = None
+    meta_rng: np.random.Generator | None = None
+    belief_mu: np.ndarray | None = None
+    belief_var: np.ndarray | None = None
 
     def payload_target_share(self) -> float:
         return self.b_payload / max(self.n, 1)
@@ -692,17 +695,18 @@ class ConstrainedAdaptiveGreedyPayload:
 class TwoStagePolicy:
     name: str
     probe_policy: Policy
-    payload_policy: DebtAwarePayload
+    payload_policy: Policy
 
     def step(self, state: SchedulerState, x_true: np.ndarray, *, metadata_noise: float, metadata_loss: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         # Stage 1: probe
         probe_set = self.probe_policy.select_probe(state)
-        # Reveal metadata for probed loops, with noise and channel loss.
+        # Reveal metadata for probed loops, with noise and channel loss (isolated meta_rng).
+        rng_m = state.meta_rng if state.meta_rng is not None else state.rng
         metadata = state.xh.copy()
         mask = np.zeros(state.n, dtype=bool)
         for i in probe_set:
-            if state.rng.random() < (1.0 - metadata_loss):
-                noise = state.rng.normal(0.0, metadata_noise) if metadata_noise > 0 else 0.0
+            if rng_m.random() < (1.0 - metadata_loss):
+                noise = rng_m.normal(0.0, metadata_noise) if metadata_noise > 0 else 0.0
                 metadata[i] = x_true[i] + noise
                 mask[i] = True
                 state.last_metadata[i] = metadata[i]
@@ -711,6 +715,288 @@ class TwoStagePolicy:
         # Stage 2: payload
         payload_set = self.payload_policy.select(state, probe_set, metadata, mask)
         return probe_set, payload_set, metadata, mask
+
+
+# ---------------- Unified Persistent Bayesian-Posterior CAW-VoU v2 ----------
+
+def student_t_posterior(
+    mu: np.ndarray,
+    var: np.ndarray,
+    m: np.ndarray,
+    mask: np.ndarray,
+    sm2: float,
+    *,
+    mode: str = "student_t",
+    nu: float = 3.0,
+    n_iter: int = 2,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Bayesian state fusion given noisy Stage-1 probe metadata m = X + N(0, sm2).
+
+    - ``student_t``: 2-iteration IRLS heavy-tailed Student-t (df=nu) scale-mixture filter.
+    - ``kalman``: exact Gaussian Kalman fusion.
+    - ``direct``: flat non-informative prior (mu+=m, var+=sm2).
+    """
+    mp = np.asarray(mu, dtype=float).copy()
+    vp = np.asarray(var, dtype=float).copy()
+    idx = np.asarray(mask, dtype=bool)
+    if not np.any(idx):
+        return mp, vp
+    v0 = np.maximum(vp[idx], 1e-12)
+    if mode == "direct":
+        mp[idx] = m[idx]
+        vp[idx] = max(float(sm2), 1e-12)
+        return mp, vp
+    if mode == "kalman" or sm2 <= 0.0:
+        gain = v0 / (v0 + max(float(sm2), 1e-12)) if sm2 > 0.0 else np.ones_like(v0)
+        mp[idx] = mp[idx] + gain * (m[idx] - mp[idx])
+        vp[idx] = (1.0 - gain) * v0
+        return mp, vp
+    if mode == "student_t":
+        veff = v0.copy()
+        diff2 = (m[idx] - mp[idx]) ** 2
+        for _ in range(max(int(n_iter), 1)):
+            d2 = diff2 / (veff + sm2)
+            lam = (nu + 1.0) / (nu + d2)
+            veff = np.maximum(v0 / np.maximum(lam, 1e-4), v0)
+        gain = veff / (veff + sm2)
+        mp[idx] = mp[idx] + gain * (m[idx] - mp[idx])
+        vp[idx] = (1.0 - gain) * veff
+        return mp, vp
+    raise ValueError(f"Unknown posterior mode {mode!r}")
+
+
+def unified_vou(
+    ar: AR1Model,
+    mu: np.ndarray,
+    var: np.ndarray,
+    xh: np.ndarray,
+    steps: np.ndarray | None,
+    *,
+    lambda_safety: float = 6.0,
+    g_max: float = 1.0,
+    ecdf_mode: str = "multi_h_pooled",
+    vou_mode: str = "classic",
+    rho: float = 6.0,
+) -> np.ndarray:
+    """Bounded unified Value-of-Update functional in [0, g_max + lambda_safety]."""
+    xh_safe = ((xh >= safety.SAFE_MIN) & (xh <= safety.SAFE_MAX)).astype(float)
+    if vou_mode == "ev_cost":
+        sig2 = np.asarray(ar.sigma, dtype=float) ** 2
+        est_now = (mu - xh) ** 2 + np.maximum(var, 1e-12)
+        track_red = np.minimum(np.maximum(est_now - sig2, 0.0) / (safety.RANGE ** 2), g_max)
+        es = ar.empirical_expected_shortfall(
+            mu, var, safe_min=safety.SAFE_MIN, safe_max=safety.SAFE_MAX,
+            steps=steps, mode=ecdf_mode,
+        )
+        return track_red + rho * (es / safety.RANGE) * xh_safe
+
+    track = np.minimum(((mu - xh) / safety.RANGE) ** 2, g_max)
+    pvio = ar.empirical_safety_prob(
+        mu, var, safe_min=safety.SAFE_MIN, safe_max=safety.SAFE_MAX,
+        steps=steps, mode=ecdf_mode,
+    )
+    if vou_mode == "severity":
+        es = ar.empirical_expected_shortfall(
+            mu, var, safe_min=safety.SAFE_MIN, safe_max=safety.SAFE_MAX,
+            steps=steps, mode=ecdf_mode,
+        )
+        danger = pvio + (rho / safety.RANGE) * es
+        return np.minimum(track, g_max) + lambda_safety * np.minimum(danger, 1.0 + rho) * xh_safe
+    return track + lambda_safety * pvio * xh_safe
+
+
+def _prior_belief_stats(state: SchedulerState, h: int, use_persistent_belief: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    ages_i = np.maximum(state.age.astype(int), 0)
+    steps = np.minimum(ages_i, h)
+    if use_persistent_belief and state.belief_mu is not None and state.belief_var is not None:
+        return state.belief_mu, state.belief_var, np.minimum(np.maximum(ages_i, 1), h)
+    mu, var = state.ar.forecast_stats(state.xh, state.age, h=h)
+    return mu, var, steps
+
+
+class ShadowVoIProbe(Policy):
+    """Canonical Stage-1 probe rule: Shadow-Price Value of Information + grace debt."""
+
+    name = "shadow_voi_probe"
+
+    def __init__(
+        self,
+        lambda_safety: float = 6.0,
+        h: int = 4,
+        metadata_noise_std: float = 0.25,
+        w_debt: float = 0.05,
+        w_debt_pay: float = 1.0,
+        g_max: float = 1.0,
+        p_clip_min: float = 0.25,
+        post_mode: str = "student_t",
+        ecdf_mode: str = "multi_h_pooled",
+        stage1_mode: str = "shadow_voi",  # shadow_voi | prior
+        use_persistent_belief: bool = True,
+        vou_mode: str = "classic",
+        rho: float = 6.0,
+        corr: np.ndarray | None = None,
+        use_correlation_credit: bool = False,
+    ):
+        self.lambda_safety = float(lambda_safety)
+        self.h = int(h)
+        self.sm2 = float(metadata_noise_std) ** 2
+        self.w_debt = float(w_debt)
+        self.w_debt_pay = float(w_debt_pay)
+        self.g_max = float(g_max)
+        self.p_clip_min = float(p_clip_min)
+        self.post_mode = post_mode
+        self.ecdf_mode = ecdf_mode
+        self.stage1_mode = stage1_mode
+        self.use_persistent_belief = bool(use_persistent_belief)
+        self.vou_mode = vou_mode
+        self.rho = float(rho)
+        self.corr = None if corr is None else np.asarray(corr, dtype=float)
+        self.use_correlation_credit = bool(use_correlation_credit)
+
+    def select_probe(self, state: SchedulerState) -> np.ndarray:
+        n = state.n
+        b_pr = min(state.b_probe, n)
+        if b_pr <= 0:
+            return np.empty(0, dtype=int)
+        mu, var, steps = _prior_belief_stats(state, self.h, self.use_persistent_belief)
+        p_succ = np.clip(predict_success_vec(state.pi_bad, state.channel), self.p_clip_min, 1.0)
+        debt_pr = state.fairness_debt("probe")
+        vou_prior = unified_vou(
+            state.ar, mu, var, state.xh, steps,
+            lambda_safety=self.lambda_safety, g_max=self.g_max,
+            ecdf_mode=self.ecdf_mode, vou_mode=self.vou_mode, rho=self.rho,
+        )
+
+        if self.stage1_mode == "prior" or state.b_payload <= 0 or n <= state.b_payload:
+            val = p_succ * vou_prior
+        else:
+            b_pay = min(state.b_payload, n)
+            d_pay = state.fairness_debt("payload")
+            s_prior = p_succ * vou_prior + self.w_debt_pay * d_pay
+            theta = float(np.partition(s_prior, n - b_pay)[n - b_pay])
+            zq = getattr(state.ar, "_quad_z", None)
+            qw = getattr(state.ar, "_quad_w", None)
+            if zq is None or qw is None:
+                zq = np.array([-2.3263, -1.6449, -0.8416, 0.0, 0.8416, 1.6449, 2.3263])
+                qw = np.array([0.03, 0.095, 0.225, 0.30, 0.225, 0.095, 0.03])
+            sd_x = np.sqrt(np.maximum(var, 0.0))
+            all_mask = np.ones(n, dtype=bool)
+            exp_surplus = np.zeros(n, dtype=float)
+            for zpt, wgt in zip(zq, qw):
+                m_sim = mu + float(zpt) * sd_x
+                mp, vp = student_t_posterior(mu, var, m_sim, all_mask, self.sm2, mode=self.post_mode)
+                vp_vou = unified_vou(
+                    state.ar, mp, vp, state.xh, np.ones(n, dtype=int),
+                    lambda_safety=self.lambda_safety, g_max=self.g_max,
+                    ecdf_mode=self.ecdf_mode, vou_mode=self.vou_mode, rho=self.rho,
+                )
+                s_post = p_succ * vp_vou + self.w_debt_pay * d_pay
+                exp_surplus += float(wgt) * np.maximum(s_post - theta, 0.0)
+            val = np.maximum(exp_surplus - np.maximum(s_prior - theta, 0.0), 0.0)
+
+        if self.use_correlation_credit and self.corr is not None and self.corr.shape == (n, n):
+            # Correlation-discounted greedy pass preserving VoI priority on uncorrelated nodes
+            Rabs = np.abs(self.corr)
+            selected: list[int] = []
+            avail = np.ones(n, dtype=bool)
+            rem = val.copy()
+            for _ in range(b_pr):
+                sc = rem + self.w_debt * debt_pr
+                sc[~avail] = -np.inf
+                best = int(np.argmax(sc))
+                selected.append(best)
+                avail[best] = False
+                rem = rem * np.maximum(1.0 - 0.5 * (Rabs[:, best] ** 2), 0.0)
+            return np.array(selected, dtype=int)
+
+        score = val + self.w_debt * debt_pr
+        return topk(score, b_pr, tie_breaker=state.probe_service_age)
+
+
+class PosteriorVoUPayload(Policy):
+    """Canonical Stage-2 payload rule: Student-t posterior update + unified VoU + grace debt."""
+
+    name = "posterior_vou_payload"
+
+    def __init__(
+        self,
+        lambda_safety: float = 6.0,
+        h: int = 4,
+        metadata_noise_std: float = 0.25,
+        w_debt: float = 1.0,
+        g_max: float = 1.0,
+        p_clip_min: float = 0.25,
+        post_mode: str = "student_t",
+        ecdf_mode: str = "multi_h_pooled",
+        use_persistent_belief: bool = True,
+        vou_mode: str = "classic",
+        rho: float = 6.0,
+    ):
+        self.lambda_safety = float(lambda_safety)
+        self.h = int(h)
+        self.sm2 = float(metadata_noise_std) ** 2
+        self.w_debt = float(w_debt)
+        self.g_max = float(g_max)
+        self.p_clip_min = float(p_clip_min)
+        self.post_mode = post_mode
+        self.ecdf_mode = ecdf_mode
+        self.use_persistent_belief = bool(use_persistent_belief)
+        self.vou_mode = vou_mode
+        self.rho = float(rho)
+
+    def select(self, state: SchedulerState, probe_set: np.ndarray, metadata: np.ndarray, mask: np.ndarray) -> np.ndarray:
+        b = min(state.b_payload, state.n)
+        if b <= 0:
+            return np.empty(0, dtype=int)
+        mu, var, steps = _prior_belief_stats(state, self.h, self.use_persistent_belief)
+        mask_b = np.asarray(mask, dtype=bool)
+        mp, vp = student_t_posterior(mu, var, metadata, mask_b, self.sm2, mode=self.post_mode)
+        if self.use_persistent_belief and state.belief_mu is not None and state.belief_var is not None and np.any(mask_b):
+            state.belief_mu[mask_b] = mp[mask_b]
+            state.belief_var[mask_b] = vp[mask_b]
+        steps_post = np.where(mask_b, 1, steps)
+        vou = unified_vou(
+            state.ar, mp, vp, state.xh, steps_post,
+            lambda_safety=self.lambda_safety, g_max=self.g_max,
+            ecdf_mode=self.ecdf_mode, vou_mode=self.vou_mode, rho=self.rho,
+        )
+        p_succ = np.clip(predict_success_vec(state.pi_bad, state.channel), self.p_clip_min, 1.0)
+        debt = state.fairness_debt("payload")
+        score = p_succ * vou + self.w_debt * debt
+        return topk(score, b, tie_breaker=state.payload_service_age)
+
+
+def make_caw_vou_policy(
+    label: str = "CAW-VoU",
+    *,
+    lambda_safety: float = 6.0,
+    h: int = 4,
+    metadata_noise_std: float = 0.25,
+    w_debt_pr: float = 0.05,
+    w_debt_pay: float = 1.0,
+    g_max: float = 1.0,
+    post_mode: str = "student_t",
+    ecdf_mode: str = "multi_h_pooled",
+    stage1_mode: str = "shadow_voi",
+    use_persistent_belief: bool = True,
+    vou_mode: str = "classic",
+    rho: float = 6.0,
+    corr: np.ndarray | None = None,
+    use_correlation_credit: bool = False,
+) -> TwoStagePolicy:
+    probe = ShadowVoIProbe(
+        lambda_safety=lambda_safety, h=h, metadata_noise_std=metadata_noise_std,
+        w_debt=w_debt_pr, w_debt_pay=w_debt_pay, g_max=g_max,
+        post_mode=post_mode, ecdf_mode=ecdf_mode, stage1_mode=stage1_mode,
+        use_persistent_belief=use_persistent_belief, vou_mode=vou_mode, rho=rho,
+        corr=corr, use_correlation_credit=use_correlation_credit,
+    )
+    payload = PosteriorVoUPayload(
+        lambda_safety=lambda_safety, h=h, metadata_noise_std=metadata_noise_std,
+        w_debt=w_debt_pay, g_max=g_max, post_mode=post_mode, ecdf_mode=ecdf_mode,
+        use_persistent_belief=use_persistent_belief, vou_mode=vou_mode, rho=rho,
+    )
+    return TwoStagePolicy(name=label, probe_policy=probe, payload_policy=payload)
 
 
 # ---------------- factory ---------------------------------------------------

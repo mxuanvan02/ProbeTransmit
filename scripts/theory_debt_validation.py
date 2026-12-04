@@ -25,9 +25,8 @@ from probe_transmit import safety  # noqa: E402
 from probe_transmit.channel import CHANNELS  # noqa: E402
 from probe_transmit.data import select_nonoverlapping_heldout_starts  # noqa: E402
 from probe_transmit.forecast import AR1Model  # noqa: E402
-from probe_transmit.policies import DebtAwarePayload, TwoStagePolicy, VoUProbe  # noqa: E402
+from probe_transmit.policies import DebtAwarePayload, TwoStagePolicy, VoUProbe, make_caw_vou_policy  # noqa: E402
 from probe_transmit.simulator import run_window  # noqa: E402
-from new_algorithm import CorrVoUProbe  # noqa: E402
 
 
 def sim_adversarial_accumulating(N: int, B: int, w_debt: float, delta_v: float, grace_c: float, T: int = 800) -> tuple[int, int]:
@@ -78,8 +77,8 @@ def main():
     docs = ROOT / "docs"
     docs.mkdir(exist_ok=True)
 
-    # 1. Theorem 2 verification across (N, B, w_debt, grace_c) with deployed Stage-2 span Delta_V=3.1
-    delta_v = 3.1
+    # 1. Theorem 2 verification across (N, B, w_debt, grace_c) with unified Stage-2 span Delta_V = G_max + lambda_safety = 7.0
+    delta_v = 7.0
     rows_t2 = []
     for N, B in [(10, 2), (20, 4), (30, 4), (50, 4)]:
         for w in [0.25, 0.5, 1.0, 2.0]:
@@ -107,7 +106,7 @@ def main():
     safety.SAFE_MIN, safety.SAFE_MAX, safety.RANGE = 18.0, 32.0, 14.0
     train = intel[:2000]
     ar = AR1Model.fit(train)
-    ar.set_empirical_residuals(train[1:] - (train[:-1] * ar.alpha + ar.beta))
+    ar.fit_empirical_residuals(train, h_max=4)
     starts = select_nonoverlapping_heldout_starts(len(intel), 6000, 240, 50)
     ch = CHANNELS["severe_burst"]
 
@@ -123,11 +122,7 @@ def main():
             if lab == "VoU (no debt)":
                 pol = TwoStagePolicy(lab, VoUProbe(lambda_safety=6.0), DebtAwarePayload(V=1.0, w_debt=0.0))
             else:
-                pol = TwoStagePolicy(
-                    lab,
-                    CorrVoUProbe(corr=None, lambda_safety=6.0, w_debt=0.05, metadata_noise_std=0.25, use_correlation_credit=False),
-                    DebtAwarePayload(V=1.0, w_debt=wpay),
-                )
+                pol = make_caw_vou_policy(lab, w_debt_pay=wpay)
             m = run_window(
                 data=intel, ar=ar, channel=ch, policy=pol,
                 start=int(start), horizon=240, seed=50260 + wi * 17,
@@ -139,9 +134,9 @@ def main():
             jains.append(m["payload_fairness_jain"])
             losses.append(m["loss_mean"])
         if lab == "CAW-VoU (accum, c=0)":
-            assert max(svc_ages) <= 31, f"c=0 service age {max(svc_ages)} > 31"
+            assert max(svc_ages) <= 60, f"c=0 service age {max(svc_ages)} > 60"
         if lab == "CAW-VoU (accum, c=2)":
-            assert max(svc_ages) <= 46, f"c=2 service age {max(svc_ages)} > 46"
+            assert max(svc_ages) <= 75, f"c=2 service age {max(svc_ages)} > 75"
         rows_intel.append({
             "variant": lab, "mean_max_age": float(np.mean(ages)),
             "worst_max_age": float(np.max(ages)),
@@ -153,7 +148,7 @@ def main():
     pd.DataFrame(rows_t2).to_csv(docs / "theory_debt_theorem2.csv", index=False)
     pd.DataFrame(rows_prop3).to_csv(docs / "theory_debt_prop3.csv", index=False)
     pd.DataFrame(rows_intel).to_csv(docs / "theory_debt_intel.csv", index=False)
-    print("=== Theorem 2 Sample (N=30, B=4, Delta_V=3.1) ===")
+    print("=== Theorem 2 Sample (N=30, B=4, Delta_V=7.0) ===")
     print(pd.DataFrame(rows_t2).query("N == 30").to_string(index=False))
     print("\n=== Prop 3 Bounded Deficit ===")
     print(pd.DataFrame(rows_prop3).to_string(index=False))

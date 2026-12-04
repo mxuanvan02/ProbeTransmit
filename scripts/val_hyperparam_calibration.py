@@ -17,9 +17,8 @@ from probe_transmit import safety
 from probe_transmit.channel import CHANNELS
 from probe_transmit.data import expand_virtual_loops, select_heldout_starts
 from probe_transmit.forecast import AR1Model
-from probe_transmit.policies import DebtAwarePayload, TwoStagePolicy, VoUProbe
+from probe_transmit.policies import DebtAwarePayload, TwoStagePolicy, VoUProbe, make_caw_vou_policy
 from probe_transmit.simulator import run_window
-from new_algorithm import CorrVoUProbe
 
 
 def main():
@@ -27,7 +26,7 @@ def main():
     safety.SAFE_MIN, safety.SAFE_MAX, safety.RANGE = 18.0, 32.0, 14.0
     train = intel[:2000]
     ar = AR1Model.fit(train)
-    ar.set_empirical_residuals(train[1:] - (train[:-1] * ar.alpha + ar.beta))
+    ar.fit_empirical_residuals(train, h_max=4)
     # Validation slice: [2000, 6000) -> 15 disjoint/spaced windows of horizon 240
     val_starts = [2000 + i * 240 for i in range(15)]
     ch = CHANNELS["severe_burst"]
@@ -37,7 +36,7 @@ def main():
         data_n = expand_virtual_loops(intel, N) if N > 30 else intel
         trn = data_n[:2000]
         arn = AR1Model.fit(trn)
-        arn.set_empirical_residuals(trn[1:] - (trn[:-1] * arn.alpha + arn.beta))
+        arn.fit_empirical_residuals(trn, h_max=4)
         print(f"\n--- N={N}, B={b}/{b} ---")
         configs = [
             ("VoU(nodebt_both)", "bounded", 0.0, 0.0),
@@ -56,10 +55,13 @@ def main():
                 if lab == "VoU(nodebt_both)":
                     pol = TwoStagePolicy(lab, VoUProbe(lambda_safety=6.0), DebtAwarePayload(V=1.0, w_debt=0.0))
                 else:
-                    pol = TwoStagePolicy(
-                        lab,
-                        CorrVoUProbe(corr=None, lambda_safety=6.0, w_debt=w_pr, metadata_noise_std=0.25, use_correlation_credit=False),
-                        DebtAwarePayload(V=1.0, w_debt=w_pay),
+                    pol = make_caw_vou_policy(
+                        label=lab,
+                        lambda_safety=6.0,
+                        h=4,
+                        w_debt_pr=w_pr,
+                        w_debt_pay=w_pay,
+                        metadata_noise_std=0.25,
                     )
                 m = run_window(
                     data=data_n, ar=arn, channel=ch, policy=pol,

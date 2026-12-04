@@ -50,8 +50,15 @@ def update_bad_belief(prior_bad: float, ok: bool, params: ChannelParams) -> floa
     return float(np.clip(posterior, 1e-3, 1.0 - 1e-3))
 
 
+def propagate_bad_belief(post_bad: float, params: ChannelParams) -> float:
+    """Propagate prior slot's posterior P(bad) one Markov step forward (Eq. 3)."""
+    return float(post_bad * (1.0 - params.p_bg) + (1.0 - post_bad) * params.p_gb)
+
+
 def predict_success(prior_bad: float, params: ChannelParams) -> float:
-    return float(prior_bad * params.p_ok_bad + (1.0 - prior_bad) * params.p_ok_good)
+    """Expected delivery success probability from previous slot's posterior (Eqs. 3 & 5)."""
+    bar_bad = propagate_bad_belief(prior_bad, params)
+    return float(bar_bad * params.p_ok_bad + (1.0 - bar_bad) * params.p_ok_good)
 
 
 # ---------------- per-arm (vectorized) Gilbert-Elliott channel ----------------
@@ -117,10 +124,16 @@ def update_bad_belief_vec(
     return np.clip(out, 1e-3, 1.0 - 1e-3)
 
 
+def propagate_bad_belief_vec(post_bad: np.ndarray, params: ChannelParams) -> np.ndarray:
+    """(N,) one-step Markov belief propagation before slot decisions (Eq. 3)."""
+    post_bad = np.asarray(post_bad, dtype=float)
+    return post_bad * (1.0 - params.p_bg) + (1.0 - post_bad) * params.p_gb
+
+
 def predict_success_vec(prior_bad: np.ndarray, params: ChannelParams) -> np.ndarray:
-    """(N,) per-arm expected delivery success probability."""
-    prior_bad = np.asarray(prior_bad, dtype=float)
-    return prior_bad * params.p_ok_bad + (1.0 - prior_bad) * params.p_ok_good
+    """(N,) per-arm expected delivery success probability from pre-slot prior (Eqs. 3 & 5)."""
+    bar_bad = propagate_bad_belief_vec(prior_bad, params)
+    return bar_bad * params.p_ok_bad + (1.0 - bar_bad) * params.p_ok_good
 
 
 def step_state_correlated_vec(

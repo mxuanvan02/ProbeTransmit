@@ -36,9 +36,8 @@ from probe_transmit import safety  # noqa: E402
 from probe_transmit.channel import CHANNELS  # noqa: E402
 from probe_transmit.data import select_nonoverlapping_heldout_starts  # noqa: E402
 from probe_transmit.forecast import AR1Model  # noqa: E402
-from probe_transmit.policies import DebtAwarePayload, TwoStagePolicy, VoUProbe, build  # noqa: E402
+from probe_transmit.policies import DebtAwarePayload, TwoStagePolicy, VoUProbe, build, make_caw_vou_policy  # noqa: E402
 from probe_transmit.simulator import run_window  # noqa: E402
-from new_algorithm import CorrVoUProbe  # noqa: E402
 from policies.maxweight_baseline import make_maxweight_policy  # noqa: E402
 
 SEED_BASE = 50260
@@ -95,20 +94,20 @@ def main():
     safety.SAFE_MIN, safety.SAFE_MAX, safety.RANGE = 18.0, 32.0, 14.0
     train = intel[:2000]
     ar = AR1Model.fit(train)
-    ar.set_empirical_residuals(train[1:] - (train[:-1] * ar.alpha + ar.beta))
+    ar.fit_empirical_residuals(train, h_max=4)
     starts = select_nonoverlapping_heldout_starts(len(intel), 6000, HORIZON, 50)
     ch = CHANNELS["severe_burst"]
     n = 30
 
     configs = [
         ("All-Push (B_pay=30)", 0, 30, True, lambda: build("max_aoi"), "bounded", 0.0),
-        ("1-Stage VoU (B_pr=0,B_pay=4)", 0, 4, False, lambda: TwoStagePolicy("1s-caw", CorrVoUProbe(corr=None, lambda_safety=6.0, w_debt=0.05, metadata_noise_std=MNOISE, use_correlation_credit=False), DebtAwarePayload(V=1.0, w_debt=1.0)), "accumulating", GRACE_C),
-        ("1-Stage VoU (B_pr=0,B_pay=6)", 0, 6, False, lambda: TwoStagePolicy("1s-caw6", CorrVoUProbe(corr=None, lambda_safety=6.0, w_debt=0.05, metadata_noise_std=MNOISE, use_correlation_credit=False), DebtAwarePayload(V=1.0, w_debt=1.0)), "accumulating", GRACE_C),
-        ("1-Stage VoU (B_pr=0,B_pay=8)", 0, 8, False, lambda: TwoStagePolicy("1s-caw8", CorrVoUProbe(corr=None, lambda_safety=6.0, w_debt=0.05, metadata_noise_std=MNOISE, use_correlation_credit=False), DebtAwarePayload(V=1.0, w_debt=1.0)), "accumulating", GRACE_C),
-        ("CAW-VoU (B_pr=2,B_pay=4)", 2, 4, False, lambda: TwoStagePolicy("caw-2-4", CorrVoUProbe(corr=None, lambda_safety=6.0, w_debt=0.05, metadata_noise_std=MNOISE, use_correlation_credit=False), DebtAwarePayload(V=1.0, w_debt=1.0)), "accumulating", GRACE_C),
-        ("CAW-VoU (B_pr=4,B_pay=4)", 4, 4, False, lambda: TwoStagePolicy("caw-4-4", CorrVoUProbe(corr=None, lambda_safety=6.0, w_debt=0.05, metadata_noise_std=MNOISE, use_correlation_credit=False), DebtAwarePayload(V=1.0, w_debt=1.0)), "accumulating", GRACE_C),
-        ("CAW-VoU (B_pr=6,B_pay=4)", 6, 4, False, lambda: TwoStagePolicy("caw-6-4", CorrVoUProbe(corr=None, lambda_safety=6.0, w_debt=0.05, metadata_noise_std=MNOISE, use_correlation_credit=False), DebtAwarePayload(V=1.0, w_debt=1.0)), "accumulating", GRACE_C),
-        ("CAW-VoU (B_pr=8,B_pay=4)", 8, 4, False, lambda: TwoStagePolicy("caw-8-4", CorrVoUProbe(corr=None, lambda_safety=6.0, w_debt=0.05, metadata_noise_std=MNOISE, use_correlation_credit=False), DebtAwarePayload(V=1.0, w_debt=1.0)), "accumulating", GRACE_C),
+        ("1-Stage VoU (B_pr=0,B_pay=4)", 0, 4, False, lambda: make_caw_vou_policy("1s-caw"), "accumulating", GRACE_C),
+        ("1-Stage VoU (B_pr=0,B_pay=6)", 0, 6, False, lambda: make_caw_vou_policy("1s-caw6"), "accumulating", GRACE_C),
+        ("1-Stage VoU (B_pr=0,B_pay=8)", 0, 8, False, lambda: make_caw_vou_policy("1s-caw8"), "accumulating", GRACE_C),
+        ("CAW-VoU (B_pr=2,B_pay=4)", 2, 4, False, lambda: make_caw_vou_policy("caw-2-4"), "accumulating", GRACE_C),
+        ("CAW-VoU (B_pr=4,B_pay=4)", 4, 4, False, lambda: make_caw_vou_policy("caw-4-4"), "accumulating", GRACE_C),
+        ("CAW-VoU (B_pr=6,B_pay=4)", 6, 4, False, lambda: make_caw_vou_policy("caw-6-4"), "accumulating", GRACE_C),
+        ("CAW-VoU (B_pr=8,B_pay=4)", 8, 4, False, lambda: make_caw_vou_policy("caw-8-4"), "accumulating", GRACE_C),
         ("VoU (B_pr=4,B_pay=4)", 4, 4, False, lambda: TwoStagePolicy("vou-4-4", VoUProbe(lambda_safety=6.0), DebtAwarePayload(V=1.0, w_debt=0.0)), "bounded", 0.0),
         ("MaxAoI (B_pr=4,B_pay=4)", 4, 4, False, lambda: build("max_aoi"), "accumulating", GRACE_C),
         ("AoII-belief (B_pr=4,B_pay=4)", 4, 4, False, lambda: build("aoii", w_vio=1.0, h=4), "accumulating", GRACE_C),

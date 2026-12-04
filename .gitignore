@@ -29,16 +29,21 @@ data/interim/
 # --- Processed result tables: ship only compact summary CSVs cited in the manuscript ---
 docs/*
 !docs/exp1_cross_dataset_summary.csv
+!docs/exp1_intel_ablation_safeharbor.csv
 !docs/exp1_intel_danger_ablation.csv
 !docs/exp1_intel_exogenous_excursion_summary.csv
 !docs/exp1_intel_sota_summary.csv
 !docs/exp1_singlethread_runtime.csv
+!docs/exp1_val_tuned_baselines.csv
 !docs/exp2_scalability_summary.csv
 !docs/exp2_sensitivity_summary.csv
 !docs/exp3a_intel_connectivity_summary.csv
 !docs/exp3b_correlated_fading_summary.csv
 !docs/exp4_volatile_summary.csv
 !docs/exp5_energy_pareto.csv
+!docs/exp6_keti_ablation.csv
+!docs/exp6_probe_loss_sweep.csv
+!docs/exp6_student_t_heavy_tail.csv
 !docs/theory_debt_intel.csv
 !docs/theory_debt_prop3.csv
 !docs/theory_debt_theorem2.csv

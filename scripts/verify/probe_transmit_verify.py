@@ -20,7 +20,7 @@ sys.path.insert(0, str(ROOT))
 
 from probe_transmit.channel import CHANNELS  # noqa: E402
 from probe_transmit.forecast import AR1Model  # noqa: E402
-from probe_transmit.policies import build  # noqa: E402
+from probe_transmit.policies import build, make_caw_vou_policy  # noqa: E402
 from probe_transmit.simulator import run_window  # noqa: E402
 
 
@@ -48,6 +48,7 @@ def main() -> int:
     data = make_panel()
     train = data[:80]
     ar = AR1Model.fit(train)
+    ar.fit_empirical_residuals(train, h_max=4)
     policy = build("active", V=1.0, mode="balanced")
     result = run_window(
         data=data,
@@ -64,12 +65,39 @@ def main() -> int:
         debt_mode="accumulating",
         grace_mult=2.0,
     )
+    caw_policy = make_caw_vou_policy(
+        label="CAW-VoU",
+        lambda_safety=6.0,
+        h=4,
+        w_debt_pr=0.05,
+        w_debt_pay=1.0,
+        metadata_noise_std=0.25,
+    )
+    caw_result = run_window(
+        data=data,
+        ar=ar,
+        channel=CHANNELS["severe_burst"],
+        policy=caw_policy,
+        start=80,
+        horizon=60,
+        seed=17,
+        b_probe=3,
+        b_payload=3,
+        metadata_noise=0.25,
+        metadata_loss=0.0,
+        debt_mode="accumulating",
+        grace_mult=2.0,
+    )
     checks = {
         "imports": True,
-        "finite_loss": bool(np.isfinite(result["loss_mean"])),
-        "finite_rmse": bool(np.isfinite(result["rmse_mean"])),
-        "fairness_in_range": bool(0.0 <= result["payload_fairness_jain"] <= 1.0),
+        "finite_loss": bool(np.isfinite(result["loss_mean"]) and np.isfinite(caw_result["loss_mean"])),
+        "finite_rmse": bool(np.isfinite(result["rmse_mean"]) and np.isfinite(caw_result["rmse_mean"])),
+        "fairness_in_range": bool(
+            0.0 <= result["payload_fairness_jain"] <= 1.0
+            and 0.0 <= caw_result["payload_fairness_jain"] <= 1.0
+        ),
         "result": result,
+        "caw_vou_result": caw_result,
     }
     out = ROOT / args.output
     out.parent.mkdir(parents=True, exist_ok=True)

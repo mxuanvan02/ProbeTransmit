@@ -114,6 +114,12 @@ class AR1Model:
     _sorted_z: np.ndarray | None = field(default=None, init=False, repr=False)
     _prefix_z: np.ndarray | None = field(default=None, init=False, repr=False)
     _res_max: float = field(default=0.0, init=False, repr=False)
+    _h_max: int = field(default=4, init=False, repr=False)
+    _sorted_z_by_h: dict[int, np.ndarray] = field(default_factory=dict, init=False, repr=False)
+    _prefix_z_by_h: dict[int, np.ndarray] = field(default_factory=dict, init=False, repr=False)
+    _node_z_by_h: dict[int, list[np.ndarray]] = field(default_factory=dict, init=False, repr=False)
+    _quad_z: np.ndarray | None = field(default=None, init=False, repr=False)
+    _quad_w: np.ndarray | None = field(default=None, init=False, repr=False)
 
     @classmethod
     def fit(cls, train: np.ndarray) -> "AR1Model":
@@ -134,16 +140,68 @@ class AR1Model:
 
     def set_empirical_residuals(self, residuals: np.ndarray) -> None:
         self.residuals = residuals
-        flat = np.asarray(residuals, dtype=float).ravel()
-        if flat.size > 0:
-            z = flat / (float(np.std(flat)) + 1e-9)
-            self._sorted_z = np.sort(z)
-            self._prefix_z = np.concatenate([[0.0], np.cumsum(self._sorted_z)])
-            self._res_max = float(max(abs(self._sorted_z[0]), abs(self._sorted_z[-1])))
-        else:
+        arr = np.asarray(residuals, dtype=float)
+        if arr.size == 0:
             self._sorted_z = None
             self._prefix_z = None
             self._res_max = 0.0
+            self._sorted_z_by_h.clear()
+            self._prefix_z_by_h.clear()
+            self._node_z_by_h.clear()
+            self._quad_z = None
+            self._quad_w = None
+            return
+        # Standardize per node when residuals shape matches (T, N); falls back to vector std otherwise.
+        if arr.ndim == 2 and arr.shape[1] == self.sigma.size:
+            z_mat = arr / (self.sigma[None, :] + 1e-9)
+            z = z_mat.ravel()
+            self._node_z_by_h[1] = [np.sort(z_mat[:, j]) for j in range(arr.shape[1])]
+        else:
+            flat = arr.ravel()
+            z = flat / (float(np.std(flat)) + 1e-9)
+        self._sorted_z = np.sort(z)
+        self._prefix_z = np.concatenate([[0.0], np.cumsum(self._sorted_z)])
+        self._res_max = float(max(abs(self._sorted_z[0]), abs(self._sorted_z[-1])))
+        self._sorted_z_by_h[1] = self._sorted_z
+        self._prefix_z_by_h[1] = self._prefix_z
+        self._h_max = max(self._h_max, 1)
+        qs = np.array([0.01, 0.05, 0.20, 0.50, 0.80, 0.95, 0.99])
+        self._quad_z = np.quantile(self._sorted_z, qs)
+        self._quad_w = np.array([0.03, 0.095, 0.225, 0.30, 0.225, 0.095, 0.03])
+
+    def fit_empirical_residuals(self, train: np.ndarray, h_max: int = 4) -> None:
+        """Fit per-node standardized multi-horizon empirical residual ECDFs F_m^{(k)} for k=1..h_max."""
+        train = np.asarray(train, dtype=float)
+        T, n = train.shape
+        self._h_max = int(max(h_max, 1))
+        self._sorted_z_by_h.clear()
+        self._prefix_z_by_h.clear()
+        self._node_z_by_h.clear()
+        for k in range(1, self._h_max + 1):
+            if T <= k:
+                continue
+            mu_k = train[:-k].copy()
+            var_k = np.zeros(n, dtype=float)
+            for _ in range(k):
+                mu_k = mu_k * self.alpha[None, :] + self.beta[None, :]
+                var_k = (self.alpha ** 2) * var_k + self.sigma ** 2
+            sd_k = np.sqrt(np.maximum(var_k, 0.0)) + 1e-9
+            err_k = train[k:] - mu_k
+            if k == 1:
+                self.residuals = err_k
+            z_k = err_k / sd_k[None, :]
+            sz = np.sort(z_k.ravel())
+            self._sorted_z_by_h[k] = sz
+            self._prefix_z_by_h[k] = np.concatenate([[0.0], np.cumsum(sz)])
+            self._node_z_by_h[k] = [np.sort(z_k[:, j]) for j in range(n)]
+        if 1 in self._sorted_z_by_h:
+            self._sorted_z = self._sorted_z_by_h[1]
+            self._prefix_z = self._prefix_z_by_h[1]
+            self._res_max = float(max(abs(self._sorted_z[0]), abs(self._sorted_z[-1])))
+        ref_k = self._h_max if self._h_max in self._sorted_z_by_h else max(self._sorted_z_by_h)
+        qs = np.array([0.01, 0.05, 0.20, 0.50, 0.80, 0.95, 0.99])
+        self._quad_z = np.quantile(self._sorted_z_by_h[ref_k], qs)
+        self._quad_w = np.array([0.03, 0.095, 0.225, 0.30, 0.225, 0.095, 0.03])
 
     def forecast_stats(self, xh: np.ndarray, ages: np.ndarray, h: int = 4) -> tuple[np.ndarray, np.ndarray]:
         """Predict mean and variance after `min(ages, h)` steps with last value `xh`."""
@@ -202,47 +260,120 @@ class AR1Model:
             hit |= (paths < safe_min) | (paths > safe_max)
         return hit.mean(axis=0)
 
-    def empirical_safety_prob(self, mu: np.ndarray, var: np.ndarray, *, safe_min: float, safe_max: float) -> np.ndarray:
+    def empirical_safety_prob(
+        self,
+        mu: np.ndarray,
+        var: np.ndarray,
+        *,
+        safe_min: float,
+        safe_max: float,
+        steps: np.ndarray | None = None,
+        mode: str = "multi_h_pooled",
+    ) -> np.ndarray:
         mu = np.asarray(mu, dtype=float)
-        std = np.sqrt(np.maximum(np.asarray(var, dtype=float), 0.0)) + 1e-9
-        z_lo = (safe_min - mu) / std
-        z_hi = (safe_max - mu) / std
-        if self._sorted_z is None:
-            cdf_lo = _norm_cdf(z_lo)
-            cdf_hi = _norm_cdf(z_hi)
-            return np.clip(cdf_lo + (1.0 - cdf_hi), 0.0, 1.0)
-        # Exact full-sample ECDF tail lookup (zero Monte Carlo variance, O(log M))
-        m = self._sorted_z.size
-        n_lo = np.searchsorted(self._sorted_z, z_lo, side="left")
-        n_hi = m - np.searchsorted(self._sorted_z, z_hi, side="right")
-        return np.clip((n_lo + n_hi) / float(m), 0.0, 1.0)
+        var = np.maximum(np.asarray(var, dtype=float), 0.0)
+        std = np.sqrt(var)
+        small = std <= 1e-9
+        fallback = ((mu < safe_min) | (mu > safe_max)).astype(float)
+        std_safe = np.where(small, 1.0, std)
+        z_lo = (safe_min - mu) / std_safe
+        z_hi = (safe_max - mu) / std_safe
+        if mode == "gaussian" or self._sorted_z is None:
+            p = np.clip(_norm_cdf(z_lo) + (1.0 - _norm_cdf(z_hi)), 0.0, 1.0)
+            return np.where(small, fallback, p)
 
-    def empirical_expected_shortfall(self, mu: np.ndarray, var: np.ndarray, *, safe_min: float, safe_max: float) -> np.ndarray:
+        # Single-horizon / legacy call (steps=None or step1_pernode or single-key dict)
+        if steps is None or mode == "step1_pernode" or len(self._sorted_z_by_h) <= 1:
+            sz = self._sorted_z_by_h.get(1, self._sorted_z)
+            m = sz.size
+            n_lo = np.searchsorted(sz, z_lo, side="left")
+            n_hi = m - np.searchsorted(sz, z_hi, side="right")
+            p = np.clip((n_lo + n_hi) / float(m), 0.0, 1.0)
+            return np.where(small, fallback, p)
+
+        n = mu.size
+        steps_c = np.clip(np.asarray(steps, dtype=int), 1, self._h_max)
+        p = np.zeros(n, dtype=float)
+        if mode == "pernode_unpooled" and self._node_z_by_h:
+            for i in range(n):
+                if small[i]:
+                    p[i] = fallback[i]
+                else:
+                    k = int(steps_c[i]) if int(steps_c[i]) in self._node_z_by_h else 1
+                    sz = self._node_z_by_h[k][i]
+                    m = sz.size
+                    n_lo = np.searchsorted(sz, z_lo[i], side="left")
+                    n_hi = m - np.searchsorted(sz, z_hi[i], side="right")
+                    p[i] = float(np.clip((n_lo + n_hi) / float(m), 0.0, 1.0))
+            return p
+
+        for k in np.unique(steps_c):
+            idx = np.where((steps_c == k) & (~small))[0]
+            if idx.size == 0:
+                continue
+            sz = self._sorted_z_by_h.get(int(k), self._sorted_z)
+            m = sz.size
+            n_lo = np.searchsorted(sz, z_lo[idx], side="left")
+            n_hi = m - np.searchsorted(sz, z_hi[idx], side="right")
+            p[idx] = np.clip((n_lo + n_hi) / float(m), 0.0, 1.0)
+        p[small] = fallback[small]
+        return p
+
+    def empirical_expected_shortfall(
+        self,
+        mu: np.ndarray,
+        var: np.ndarray,
+        *,
+        safe_min: float,
+        safe_max: float,
+        steps: np.ndarray | None = None,
+        mode: str = "multi_h_pooled",
+    ) -> np.ndarray:
         """Exact E[(X - safe_max)_+] + E[(safe_min - X)_+] under empirical residual ECDF."""
         mu = np.asarray(mu, dtype=float)
-        std = np.sqrt(np.maximum(np.asarray(var, dtype=float), 0.0)) + 1e-9
-        if self._sorted_z is None or self._prefix_z is None:
-            z_hi = (mu - safe_max) / std
-            z_lo = (safe_min - mu) / std
+        var = np.maximum(np.asarray(var, dtype=float), 0.0)
+        std = np.sqrt(var)
+        small = std <= 1e-9
+        fallback = np.maximum(mu - safe_max, 0.0) + np.maximum(safe_min - mu, 0.0)
+        std_safe = np.where(small, 1.0, std)
+        if mode == "gaussian" or self._sorted_z is None or self._prefix_z is None:
+            z_hi = (mu - safe_max) / std_safe
+            z_lo = (safe_min - mu) / std_safe
             phi_hi = np.exp(-0.5 * z_hi * z_hi) / np.sqrt(2.0 * np.pi)
             phi_lo = np.exp(-0.5 * z_lo * z_lo) / np.sqrt(2.0 * np.pi)
-            es_hi = std * (phi_hi + z_hi * _norm_cdf(z_hi))
-            es_lo = std * (phi_lo + z_lo * _norm_cdf(z_lo))
-            return np.maximum(es_hi, 0.0) + np.maximum(es_lo, 0.0)
-        m = self._sorted_z.size
-        z_hi_thr = (safe_max - mu) / std
-        z_lo_thr = (safe_min - mu) / std
-        # Upper: E[(mu + std*Z - safe_max)_+] = std * (sum_{z > z_hi_thr} z - count * z_hi_thr) / m
-        idx_hi = np.searchsorted(self._sorted_z, z_hi_thr, side="right")
-        cnt_hi = m - idx_hi
-        sum_hi = self._prefix_z[m] - self._prefix_z[idx_hi]
-        es_hi = std * np.maximum(sum_hi - cnt_hi * z_hi_thr, 0.0) / float(m)
-        # Lower: E[(safe_min - mu - std*Z)_+] = std * (count * z_lo_thr - sum_{z < z_lo_thr} z) / m
-        idx_lo = np.searchsorted(self._sorted_z, z_lo_thr, side="left")
-        cnt_lo = idx_lo
-        sum_lo = self._prefix_z[idx_lo]
-        es_lo = std * np.maximum(cnt_lo * z_lo_thr - sum_lo, 0.0) / float(m)
-        return es_hi + es_lo
+            es_hi = std_safe * (phi_hi + z_hi * _norm_cdf(z_hi))
+            es_lo = std_safe * (phi_lo + z_lo * _norm_cdf(z_lo))
+            es = np.maximum(es_hi, 0.0) + np.maximum(es_lo, 0.0)
+            return np.where(small, fallback, es)
+
+        z_hi_thr = (safe_max - mu) / std_safe
+        z_lo_thr = (safe_min - mu) / std_safe
+        if steps is None or mode == "step1_pernode" or len(self._sorted_z_by_h) <= 1:
+            sz = self._sorted_z_by_h.get(1, self._sorted_z)
+            pz = self._prefix_z_by_h.get(1, self._prefix_z)
+            m = sz.size
+            idx_hi = np.searchsorted(sz, z_hi_thr, side="right")
+            es_hi = std_safe * np.maximum((pz[m] - pz[idx_hi]) - (m - idx_hi) * z_hi_thr, 0.0) / float(m)
+            idx_lo = np.searchsorted(sz, z_lo_thr, side="left")
+            es_lo = std_safe * np.maximum(idx_lo * z_lo_thr - pz[idx_lo], 0.0) / float(m)
+            return np.where(small, fallback, es_hi + es_lo)
+
+        steps_c = np.clip(np.asarray(steps, dtype=int), 1, self._h_max)
+        es = np.zeros(mu.size, dtype=float)
+        for k in np.unique(steps_c):
+            idx = np.where((steps_c == k) & (~small))[0]
+            if idx.size == 0:
+                continue
+            sz = self._sorted_z_by_h.get(int(k), self._sorted_z)
+            pz = self._prefix_z_by_h.get(int(k), self._prefix_z)
+            m = sz.size
+            idx_hi = np.searchsorted(sz, z_hi_thr[idx], side="right")
+            es_hi = std_safe[idx] * np.maximum((pz[m] - pz[idx_hi]) - (m - idx_hi) * z_hi_thr[idx], 0.0) / float(m)
+            idx_lo = np.searchsorted(sz, z_lo_thr[idx], side="left")
+            es_lo = std_safe[idx] * np.maximum(idx_lo * z_lo_thr[idx] - pz[idx_lo], 0.0) / float(m)
+            es[idx] = es_hi + es_lo
+        es[small] = fallback[small]
+        return es
 
 
 @dataclass

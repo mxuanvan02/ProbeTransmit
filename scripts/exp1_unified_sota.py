@@ -41,12 +41,14 @@ from probe_transmit.data import (  # noqa: E402
 from probe_transmit.forecast import AR1Model  # noqa: E402
 from probe_transmit.policies import (  # noqa: E402
     DebtAwarePayload,
+    PosteriorVoUPayload,
     TwoStagePolicy,
     VoUProbe,
     build,
+    make_caw_vou_policy,
 )
 from probe_transmit.simulator import run_window  # noqa: E402
-from new_algorithm import CorrVoUProbe, fit_correlation  # noqa: E402
+from new_algorithm import fit_correlation  # noqa: E402
 from policies.aoii_baseline import make_aoii_policy  # noqa: E402
 from policies.dt_aoi_baseline import make_dt_aoi_policy  # noqa: E402
 from policies.maxweight_baseline import make_maxweight_policy  # noqa: E402
@@ -73,13 +75,14 @@ def _ci95(x: np.ndarray) -> float:
 
 
 def _paired_wilcoxon(a: np.ndarray, b: np.ndarray) -> tuple[float, int, int, int]:
-    d = a - b
+    d = np.asarray(a, dtype=float) - np.asarray(b, dtype=float)
     w = int(np.sum(d < -1e-12))
     l = int(np.sum(d > 1e-12))
     t = int(len(d) - w - l)
-    if np.allclose(d, 0.0):
+    nz = d[np.abs(d) > 1e-12]
+    if nz.size == 0:
         return 1.0, w, l, t
-    _, p = stats.wilcoxon(d, alternative="less")
+    _, p = stats.wilcoxon(nz, alternative="two-sided")
     return float(p), w, l, t
 
 
@@ -98,12 +101,12 @@ def _holm_bonferroni(pvals: list[float]) -> list[float]:
 def _build_intel_policies(R: np.ndarray):
     # Returns list of (name, policy, debt_mode, grace_mult, family)
     return [
-        # Proposed & ablations
-        ("CAW-VoU", TwoStagePolicy("CAW-VoU", CorrVoUProbe(corr=None, lambda_safety=6.0, w_debt=0.05, metadata_noise_std=MNOISE, use_correlation_credit=False), DebtAwarePayload(V=1.0, w_debt=1.0)), "accumulating", GRACE_C, "Proposed"),
-        ("CAW-VoU (accum, c=0)", TwoStagePolicy("CAW-VoU-acc0", CorrVoUProbe(corr=None, lambda_safety=6.0, w_debt=0.05, metadata_noise_std=MNOISE, use_correlation_credit=False), DebtAwarePayload(V=1.0, w_debt=1.0)), "accumulating", 0.0, "Ablation"),
-        ("CAW-VoU (bounded)", TwoStagePolicy("CAW-VoU-bnd", CorrVoUProbe(corr=None, lambda_safety=6.0, w_debt=0.05, metadata_noise_std=MNOISE, use_correlation_credit=False), DebtAwarePayload(V=1.0, w_debt=1.0)), "bounded", 0.0, "Ablation"),
-        ("CAW-VoU (corr-greedy)", TwoStagePolicy("CAW-VoU-corr", CorrVoUProbe(corr=R, lambda_safety=6.0, w_debt=0.05, metadata_noise_std=MNOISE, use_correlation_credit=True), DebtAwarePayload(V=1.0, w_debt=1.0)), "accumulating", GRACE_C, "Ablation"),
-        # Pull-based / Belief-only baselines (symmetric Stage-2 debt parity)
+        # Proposed unified Bayesian-posterior CAW-VoU & structural ablations
+        ("CAW-VoU", make_caw_vou_policy("CAW-VoU"), "accumulating", GRACE_C, "Proposed"),
+        ("CAW-VoU (accum, c=0)", make_caw_vou_policy("CAW-VoU-acc0"), "accumulating", 0.0, "Ablation"),
+        ("CAW-VoU (bounded)", make_caw_vou_policy("CAW-VoU-bnd"), "bounded", 0.0, "Ablation"),
+        ("CAW-VoU (corr-greedy)", make_caw_vou_policy("CAW-VoU-corr", corr=R, use_correlation_credit=True), "accumulating", GRACE_C, "Ablation"),
+        # Pull-based / Belief-only baselines
         ("VoU", TwoStagePolicy("VoU", VoUProbe(lambda_safety=6.0), DebtAwarePayload(V=1.0, w_debt=0.0)), "bounded", 0.0, "VoU-no-debt"),
         ("MaxAoI", build("max_aoi"), "accumulating", GRACE_C, "Freshness"),
         ("AoII-belief", build("aoii", w_vio=1.0, h=4), "accumulating", GRACE_C, "AoII-belief"),
@@ -122,6 +125,7 @@ def _build_intel_policies(R: np.ndarray):
         ("Multi-Chan.-Whittle (thr.)", make_sota_policy("mc_whittle", gamma=1.0), "bounded", 0.0, "Recent-SOTA"),
         ("Whittle-heuristic", TwoStagePolicy("Whittle-heuristic", WhittleProbe(h=0), WhittlePayload(h=0)), "bounded", 0.0, "Whittle"),
         ("Whittle-exact", TwoStagePolicy("Whittle-exact", WhittleExactProbe(lambda_safety=6.0, h=0, n_grid=16, vi_max_iter=50), DebtAwarePayload(V=1.0, w_debt=1.0)), "accumulating", GRACE_C, "Whittle"),
+        ("Whittle-exact (pers.)", TwoStagePolicy("Whittle-exact-pers", WhittleExactProbe(lambda_safety=6.0, h=0, n_grid=16, vi_max_iter=50), PosteriorVoUPayload(w_debt=1.0)), "accumulating", GRACE_C, "Whittle"),
         # Genie-aided oracle AoII reference
         ("AoII-oracle", make_aoii_policy("greedy"), "bounded", 0.0, "Oracle-Ref"),
         ("AoII-oracle+debt", make_aoii_policy("debt"), "bounded", 0.0, "Oracle-Ref"),
@@ -136,7 +140,7 @@ def _init_worker(data_path: str, safe_min: float, safe_max: float, train_len: in
     data = np.load(data_path).astype(float)
     train = data[:train_len]
     ar = AR1Model.fit(train)
-    ar.set_empirical_residuals(train[1:] - (train[:-1] * ar.alpha + ar.beta))
+    ar.fit_empirical_residuals(train, h_max=4)
     R = fit_correlation(train, shrinkage=0.1)
     _G["data"] = data
     _G["ar"] = ar
@@ -166,7 +170,7 @@ def measure_singlethread_runtimes(data, ar, R, starts):
     # Warm up ECDF/SciPy once
     _ = run_window(
         data=data, ar=ar, channel=ch,
-        policy=TwoStagePolicy("warm", CorrVoUProbe(corr=None, use_correlation_credit=False), DebtAwarePayload()),
+        policy=make_caw_vou_policy("warm"),
         start=int(starts[0]), horizon=HORIZON, seed=SEED_BASE,
         b_probe=4, b_payload=4, metadata_noise=MNOISE, debt_mode="accumulating", grace_mult=GRACE_C,
         compute_diagnostics=False,
@@ -206,12 +210,7 @@ def run_danger_ablation(data, ar, starts):
     for wi, start in enumerate(starts):
         seed = SEED_BASE + wi * SEED_STEP
         for lab, vmode, rho in configs:
-            pol = TwoStagePolicy(
-                lab,
-                CorrVoUProbe(corr=None, lambda_safety=6.0, w_debt=0.05, metadata_noise_std=MNOISE,
-                             use_correlation_credit=False, vou_mode=vmode, rho=rho),
-                DebtAwarePayload(V=1.0, w_debt=1.0),
-            )
+            pol = make_caw_vou_policy(lab, vou_mode=vmode, rho=rho)
             m = run_window(
                 data=data, ar=ar, channel=ch, policy=pol,
                 start=int(start), horizon=HORIZON, seed=seed,
@@ -254,16 +253,16 @@ def run_cross_dataset():
         lo, hi = float(np.percentile(train, 2.5)), float(np.percentile(train, 97.5))
         safety.SAFE_MIN, safety.SAFE_MAX, safety.RANGE = lo, hi, hi - lo
         ar = AR1Model.fit(train)
-        ar.set_empirical_residuals(train[1:] - (train[:-1] * ar.alpha + ar.beta))
+        ar.fit_empirical_residuals(train, h_max=4)
         if mode == "nonoverlap":
             starts = select_nonoverlapping_heldout_starts(len(data), start_min, HORIZON, n_win)
         else:
             starts = select_spaced_heldout_starts(len(data), start_min, HORIZON, n_win)
         ch = CHANNELS["severe_burst"]
         pol_specs = [
-            ("CAW-VoU", lambda: TwoStagePolicy("CAW-VoU", CorrVoUProbe(corr=None, lambda_safety=6.0, w_debt=0.05, metadata_noise_std=MNOISE, use_correlation_credit=False), DebtAwarePayload(V=1.0, w_debt=1.0)), "accumulating", GRACE_C),
-            ("CAW-VoU (bounded)", lambda: TwoStagePolicy("CAW-VoU-bnd", CorrVoUProbe(corr=None, lambda_safety=6.0, w_debt=0.05, metadata_noise_std=MNOISE, use_correlation_credit=False), DebtAwarePayload(V=1.0, w_debt=1.0)), "bounded", 0.0),
-            ("VoU", lambda: TwoStagePolicy("VoU", VoUProbe(lambda_safety=6.0), DebtAwarePayload(V=1.0, w_debt=0.0)), "bounded", 0.0),
+            ("CAW-VoU", lambda: make_caw_vou_policy("CAW-VoU"), "accumulating", GRACE_C),
+            ("CAW-VoU (bounded)", lambda: make_caw_vou_policy("CAW-VoU-bnd"), "bounded", 0.0),
+            ("VoU", lambda: VoUProbe(lambda_safety=6.0) if False else TwoStagePolicy("VoU", VoUProbe(lambda_safety=6.0), DebtAwarePayload(V=1.0, w_debt=0.0)), "bounded", 0.0),
             ("MaxAoI", lambda: build("max_aoi"), "accumulating", GRACE_C),
             ("AoII-belief", lambda: build("aoii", w_vio=1.0, h=4), "accumulating", GRACE_C),
             ("MaxWeight-AoI", lambda: make_maxweight_policy("aoi"), "bounded", 0.0),
@@ -288,22 +287,160 @@ def run_cross_dataset():
                 all_rows.append(m)
         df_d = pd.DataFrame(d_rows)
         ref = df_d[df_d.policy == "CAW-VoU"].sort_values("window_id")["loss_mean"].to_numpy()
+        d_summ = []
         for pname, _, _, _ in pol_specs:
             sub = df_d[df_d.policy == pname].sort_values("window_id")
             l = sub["loss_mean"].to_numpy()
             mv = sub["missed_violation_pct"].to_numpy()
             rm = sub["rmse_mean"].to_numpy()
             p, w, lo_c, ti = _paired_wilcoxon(ref, l) if pname != "CAW-VoU" else (np.nan, 0, 0, 0)
-            summ_rows.append({
+            d_summ.append({
                 "dataset": dname, "policy": pname, "n_windows": len(sub),
-                "loss_mean": l.mean(), "loss_ci95": _ci95(l),
+                "loss_mean": l.mean(), "loss_std": float(l.std(ddof=1)), "loss_ci95": _ci95(l),
                 "rmse_mean": rm.mean(), "rmse_ci95": _ci95(rm),
                 "missed_vio_mean": mv.mean(), "missed_vio_ci95": _ci95(mv),
                 "max_age_mean": sub["max_age"].mean(),
                 "jain_payload": sub["payload_fairness_jain"].mean(),
                 "p_vs_caw": p, "win": w, "loss_cnt": lo_c, "tie": ti,
             })
+        p_holms = _holm_bonferroni([r["p_vs_caw"] for r in d_summ])
+        for r, ph in zip(d_summ, p_holms):
+            r["p_holm"] = ph
+        summ_rows.extend(d_summ)
     return pd.DataFrame(all_rows), pd.DataFrame(summ_rows)
+
+
+def run_safeharbor_and_component_ablation():
+    """Evaluate every Safe-Harbor surrogate choice and CAW-VoU module on Intel 50w + Beijing 50w."""
+    intel = np.load(ROOT / "data/raw/intel_berkeley/intel_panel_30motes.npy").astype(float)
+    beijing = np.load(ROOT / "data/raw/_candidates/beijing_prsa/beijing_temp_panel.npy").astype(float)
+    specs = [
+        ("Full CAW-VoU (unified)", dict(stage1_mode="shadow_voi", post_mode="student_t", use_persistent_belief=True, ecdf_mode="multi_h_pooled", w_debt_pr=0.05, w_debt_pay=1.0)),
+        ("w/o Shadow-Price VoI (Prior-VoU)", dict(stage1_mode="prior", post_mode="student_t", use_persistent_belief=True, ecdf_mode="multi_h_pooled", w_debt_pr=0.05, w_debt_pay=1.0)),
+        ("w/o Student-t (Gaussian Kalman)", dict(stage1_mode="shadow_voi", post_mode="kalman", use_persistent_belief=True, ecdf_mode="multi_h_pooled", w_debt_pr=0.05, w_debt_pay=1.0)),
+        ("w/o Persistent Belief (h=4)", dict(stage1_mode="shadow_voi", post_mode="student_t", use_persistent_belief=False, ecdf_mode="multi_h_pooled", w_debt_pr=0.05, w_debt_pay=1.0)),
+        ("1-Step Pooled ECDF", dict(stage1_mode="shadow_voi", post_mode="student_t", use_persistent_belief=True, ecdf_mode="step1_pernode", w_debt_pr=0.05, w_debt_pay=1.0)),
+        ("Per-Node Unpooled ECDF", dict(stage1_mode="shadow_voi", post_mode="student_t", use_persistent_belief=True, ecdf_mode="pernode_unpooled", w_debt_pr=0.05, w_debt_pay=1.0)),
+        ("Gaussian Phi Surrogate", dict(stage1_mode="shadow_voi", post_mode="student_t", use_persistent_belief=True, ecdf_mode="gaussian", w_debt_pr=0.05, w_debt_pay=1.0)),
+        ("No Grace Debt (w_debt=0)", dict(stage1_mode="shadow_voi", post_mode="student_t", use_persistent_belief=True, ecdf_mode="multi_h_pooled", w_debt_pr=0.0, w_debt_pay=0.0)),
+    ]
+    rows = []
+    for dname, data, smin, smax in [
+        ("Intel", intel, 18.0, 32.0),
+        ("Beijing", beijing, None, None),
+    ]:
+        train = data[:2000]
+        if smin is None:
+            smin, smax = float(np.percentile(train, 2.5)), float(np.percentile(train, 97.5))
+        safety.SAFE_MIN, safety.SAFE_MAX, safety.RANGE = smin, smax, smax - smin
+        ar = AR1Model.fit(train)
+        ar.fit_empirical_residuals(train, h_max=4)
+        starts = select_nonoverlapping_heldout_starts(len(data), 6000, HORIZON, 50)
+        ch = CHANNELS["severe_burst"]
+        d_raw = {}
+        for lab, kw in specs:
+            ls, mvs, ages = [], [], []
+            for wi, st in enumerate(starts):
+                m = run_window(
+                    data=data, ar=ar, channel=ch, policy=make_caw_vou_policy(lab, **kw),
+                    start=int(st), horizon=HORIZON, seed=SEED_BASE + wi * SEED_STEP,
+                    b_probe=4, b_payload=4, metadata_noise=MNOISE,
+                    debt_mode="accumulating", grace_mult=GRACE_C,
+                )
+                ls.append(m["loss_mean"]); mvs.append(m["missed_violation_pct"]); ages.append(m["max_age"])
+            d_raw[lab] = (np.array(ls), np.array(mvs), np.array(ages))
+        ref_l = d_raw["Full CAW-VoU (unified)"][0]
+        ps = []
+        recs = []
+        for lab, _ in specs:
+            ls, mvs, ages = d_raw[lab]
+            p, w, lc, _ = _paired_wilcoxon(ref_l, ls) if lab != "Full CAW-VoU (unified)" else (np.nan, 0, 0, 0)
+            ps.append(p)
+            recs.append({
+                "dataset": dname, "variant": lab,
+                "loss_mean": float(ls.mean()), "loss_std": float(ls.std(ddof=1)), "loss_ci95": _ci95(ls),
+                "missed_vio_mean": float(mvs.mean()), "max_age_mean": float(ages.mean()),
+                "p_vs_full": p, "win": w, "loss_cnt": lc,
+            })
+        for r, ph in zip(recs, _holm_bonferroni(ps)):
+            r["p_holm"] = ph
+        rows.extend(recs)
+    return pd.DataFrame(rows)
+
+
+def run_val_tuned_baselines():
+    """Tune representative external baselines on Intel Validation [2000,6000) and evaluate on Held-Out [6000:]."""
+    from policies.sota_recent_baselines import RiskAwareAoIIPayload, RiskAwareAoIIProbe
+    intel = np.load(ROOT / "data/raw/intel_berkeley/intel_panel_30motes.npy").astype(float)
+    safety.SAFE_MIN, safety.SAFE_MAX, safety.RANGE = 18.0, 32.0, 14.0
+    train = intel[:2000]
+    ar = AR1Model.fit(train)
+    ar.fit_empirical_residuals(train, h_max=4)
+    val_starts = select_nonoverlapping_heldout_starts(6000, 2000, HORIZON, 16)
+    test_starts = select_nonoverlapping_heldout_starts(len(intel), 6000, HORIZON, 50)
+    ch = CHANNELS["severe_burst"]
+
+    candidates = {
+        "Online-Whittle (tuned)": [("g=0.5", lambda: make_sota_policy("online_whittle", gamma=0.5), "bounded", 0.0),
+                                   ("g=1.0", lambda: make_sota_policy("online_whittle", gamma=1.0), "bounded", 0.0),
+                                   ("g=2.0", lambda: make_sota_policy("online_whittle", gamma=2.0), "bounded", 0.0),
+                                   ("g=4.0", lambda: make_sota_policy("online_whittle", gamma=4.0), "bounded", 0.0)],
+        "Multi-Chan.-Whittle (tuned)": [("g=0.5", lambda: make_sota_policy("mc_whittle", gamma=0.5), "bounded", 0.0),
+                                        ("g=1.0", lambda: make_sota_policy("mc_whittle", gamma=1.0), "bounded", 0.0),
+                                        ("g=2.0", lambda: make_sota_policy("mc_whittle", gamma=2.0), "bounded", 0.0),
+                                        ("g=4.0", lambda: make_sota_policy("mc_whittle", gamma=4.0), "bounded", 0.0)],
+        "RiskAware-AoII (tuned)": [("wd=0.0,h=4", lambda: TwoStagePolicy("ra", RiskAwareAoIIProbe(w_debt=0.0, h=4), RiskAwareAoIIPayload(w_debt=0.0, h=4)), "bounded", 0.0),
+                                   ("wd=0.05,h=4", lambda: TwoStagePolicy("ra", RiskAwareAoIIProbe(w_debt=0.05, h=4), RiskAwareAoIIPayload(w_debt=0.05, h=4)), "bounded", 0.0),
+                                   ("wd=0.5,h=4", lambda: TwoStagePolicy("ra", RiskAwareAoIIProbe(w_debt=0.5, h=4), RiskAwareAoIIPayload(w_debt=0.5, h=4)), "bounded", 0.0),
+                                   ("wd=0.05,h=0", lambda: TwoStagePolicy("ra", RiskAwareAoIIProbe(w_debt=0.05, h=0), RiskAwareAoIIPayload(w_debt=0.05, h=0)), "bounded", 0.0)],
+        "MaxWeight-VoU (tuned)": [("bounded", lambda: make_maxweight_policy("vou"), "bounded", 0.0),
+                                  ("accum_c=2", lambda: make_maxweight_policy("vou"), "accumulating", GRACE_C)],
+    }
+
+    # Evaluate CAW-VoU on test_starts once for reference
+    ref_losses = np.array([
+        run_window(data=intel, ar=ar, channel=ch, policy=make_caw_vou_policy("CAW-VoU"),
+                   start=int(st), horizon=HORIZON, seed=SEED_BASE + wi * SEED_STEP,
+                   b_probe=4, b_payload=4, metadata_noise=MNOISE, debt_mode="accumulating", grace_mult=GRACE_C)["loss_mean"]
+        for wi, st in enumerate(test_starts)
+    ])
+    rows = [{
+        "policy": "CAW-VoU", "tuned_cfg": "canonical (c=2,w=1)",
+        "val_loss": np.nan, "test_loss_mean": float(ref_losses.mean()), "test_loss_ci95": _ci95(ref_losses),
+        "p_vs_caw": np.nan, "win": 0, "loss_cnt": 0,
+    }]
+    ps = [np.nan]
+    for bname, grid in candidates.items():
+        best_cfg, best_val, best_spec = None, float("inf"), None
+        for cfg_name, fac, dm, gm in grid:
+            v_ls = [
+                run_window(data=intel, ar=ar, channel=ch, policy=fac(),
+                           start=int(st), horizon=HORIZON, seed=90000 + wi * SEED_STEP,
+                           b_probe=4, b_payload=4, metadata_noise=MNOISE, debt_mode=dm, grace_mult=gm)["loss_mean"]
+                for wi, st in enumerate(val_starts)
+            ]
+            mv = float(np.mean(v_ls))
+            if mv < best_val:
+                best_val, best_cfg, best_spec = mv, cfg_name, (fac, dm, gm)
+        fac, dm, gm = best_spec
+        t_res = [
+            run_window(data=intel, ar=ar, channel=ch, policy=fac(),
+                       start=int(st), horizon=HORIZON, seed=SEED_BASE + wi * SEED_STEP,
+                       b_probe=4, b_payload=4, metadata_noise=MNOISE, debt_mode=dm, grace_mult=gm)
+            for wi, st in enumerate(test_starts)
+        ]
+        t_ls = np.array([r["loss_mean"] for r in t_res])
+        p, w, lc, _ = _paired_wilcoxon(ref_losses, t_ls)
+        ps.append(p)
+        rows.append({
+            "policy": bname, "tuned_cfg": best_cfg,
+            "val_loss": best_val, "test_loss_mean": float(t_ls.mean()), "test_loss_ci95": _ci95(t_ls),
+            "test_missed_vio": float(np.mean([r["missed_violation_pct"] for r in t_res])),
+            "p_vs_caw": p, "win": w, "loss_cnt": lc,
+        })
+    for r, ph in zip(rows, _holm_bonferroni(ps)):
+        r["p_holm"] = ph
+    return pd.DataFrame(rows)
 
 
 def main():
@@ -314,13 +451,13 @@ def main():
     safety.SAFE_MIN, safety.SAFE_MAX, safety.RANGE = 18.0, 32.0, 14.0
     train = intel[:2000]
     ar = AR1Model.fit(train)
-    ar.set_empirical_residuals(train[1:] - (train[:-1] * ar.alpha + ar.beta))
+    ar.fit_empirical_residuals(train, h_max=4)
     R = fit_correlation(train, shrinkage=0.1)
     starts = select_nonoverlapping_heldout_starts(len(intel), 6000, HORIZON, 50)
 
     t0 = time.perf_counter()
     print(f"Running Exp1 Intel SOTA (50 non-overlapping windows [6000:], N=30, B=4/4, mnoise={MNOISE})...")
-    workers = min(8, os.cpu_count() or 4)
+    workers = min(12, os.cpu_count() or 4)
     rows = []
     with ProcessPoolExecutor(
         max_workers=workers,
@@ -407,12 +544,22 @@ def main():
     df_dang.to_csv(docs / "exp1_intel_danger_ablation.csv", index=False)
     print(df_dang.to_string(index=False))
 
-    print("\nRunning Exp1 Cross-Dataset Robustness (Beijing 50w, KETI 30w)...")
+    print("\nRunning Exp1 Cross-Dataset Robustness (Beijing 50w, KETI 6w)...")
     df_cd_raw, df_cd_summ = run_cross_dataset()
     df_cd_raw.to_csv(docs / "exp1_cross_dataset_raw.csv", index=False)
     df_cd_summ.to_csv(docs / "exp1_cross_dataset_summary.csv", index=False)
     print("\n=== EXP1 CROSS-DATASET SUMMARY ===")
-    print(df_cd_summ[["dataset", "policy", "loss_mean", "loss_ci95", "missed_vio_mean", "rmse_mean", "p_vs_caw", "win", "loss_cnt"]].to_string(index=False))
+    print(df_cd_summ[["dataset", "policy", "loss_mean", "loss_ci95", "missed_vio_mean", "rmse_mean", "p_vs_caw", "p_holm", "win", "loss_cnt"]].to_string(index=False))
+
+    print("\nRunning Safe-Harbor & Component Ablation (Intel 50w + Beijing 50w)...")
+    df_sh = run_safeharbor_and_component_ablation()
+    df_sh.to_csv(docs / "exp1_intel_ablation_safeharbor.csv", index=False)
+    print(df_sh[["dataset", "variant", "loss_mean", "loss_ci95", "missed_vio_mean", "max_age_mean", "p_vs_full", "p_holm", "win", "loss_cnt"]].to_string(index=False))
+
+    print("\nRunning Fair Validation-Split Baseline Tuning (Intel [2000,6000) -> [6000:])...")
+    df_vt = run_val_tuned_baselines()
+    df_vt.to_csv(docs / "exp1_val_tuned_baselines.csv", index=False)
+    print(df_vt.to_string(index=False))
 
 
 if __name__ == "__main__":

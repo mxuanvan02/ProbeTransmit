@@ -10,6 +10,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from scipy.stats import wilcoxon
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCS = ROOT / "docs"
@@ -49,7 +50,7 @@ def plot_fig4_sensitivity(fig_dir: Path):
     sweeps = [
         ("b_probe", r"Probe budget $B_{\mathrm{pr}}$", "(a) Probe budget sweep"),
         ("lambda_safety", r"Safety weight $\lambda_{\mathrm{safety}}$", "(b) Safety weight sweep"),
-        ("packet_loss", r"Nominal channel packet-loss rate $q_{\mathrm{loss}}$", "(c) Channel packet-loss sweep"),
+        ("packet_loss", r"Channel packet-loss rate $q_{\mathrm{loss}}$", "(c) Channel packet-loss sweep"),
         ("metadata_noise", r"Metadata noise std $\sigma_{\mathrm{meta}}$", "(d) Metadata noise sweep"),
     ]
     styles = [
@@ -59,7 +60,7 @@ def plot_fig4_sensitivity(fig_dir: Path):
         ("VoU", GRAY, "d", ":", 1.8, "VoU (no debt)"),
     ]
 
-    fig, axes = plt.subplots(2, 2, figsize=(7.6, 5.6), constrained_layout=True)
+    fig, axes = plt.subplots(2, 2, figsize=(5.6, 4.25), constrained_layout=True)
     for ax, (sw, xlabel, title) in zip(axes.flat, sweeps):
         sub_sw = df[df.sweep == sw]
         for pol, col, mk, ls, lw, lab in styles:
@@ -76,12 +77,15 @@ def plot_fig4_sensitivity(fig_dir: Path):
                 lo = np.maximum(y - ci, 0.0)
                 hi = y + ci
                 ax.fill_between(x, lo, hi, color=col, alpha=0.09)
-        ax.set_title(title, pad=5)
-        ax.set_xlabel(xlabel)
-        ax.set_ylabel(r"Safety-critical loss $J$ ($\downarrow$)")
+        ax.set_title(title, pad=4, fontsize=9.5)
+        ax.set_xlabel(xlabel, fontsize=9.0)
+        ax.set_ylabel(r"Safety loss $J$ ($\downarrow$)", fontsize=9.0)
+        ax.tick_params(labelsize=8.2)
         ax.set_xticks(sorted(sub_sw["val"].unique()))
         ax.set_ylim(bottom=-0.0005)
-    axes[0, 0].legend(loc="upper right", frameon=True, framealpha=0.92, edgecolor="#CCCCCC")
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="outside upper center", ncol=2,
+               frameon=True, framealpha=0.95, edgecolor="#CCCCCC", fontsize=8.2, columnspacing=1.2)
     out = fig_dir / "fig_sensitivity.pdf"
     fig.savefig(out, bbox_inches="tight")
     plt.close(fig)
@@ -90,7 +94,7 @@ def plot_fig4_sensitivity(fig_dir: Path):
 
 def plot_fig5_lp_bridge(fig_dir: Path):
     df = pd.read_csv(DOCS / "theory_two_stage_bridge.csv").sort_values("N")
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.6, 3.05), constrained_layout=True)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(8.2, 2.80), constrained_layout=True)
 
     N = df["N"].to_numpy()
     R_lp = float(df["R_LP"].iloc[0])
@@ -107,12 +111,12 @@ def plot_fig5_lp_bridge(fig_dir: Path):
     ax1.get_xaxis().set_major_formatter(matplotlib.ticker.ScalarFormatter())
     ax1.minorticks_on()
     ax1.grid(True, which="both", alpha=0.22)
-    ax1.set_ylim(-0.69, -0.250)
+    ax1.set_ylim(-0.76, -0.245)
     ax1.set_xlabel(r"Number of sensors $N$ ($B=\alpha N$, $\alpha=4/30$)")
     ax1.set_ylabel(r"Per-arm average reward ($\uparrow$)")
     ax1.set_title(r"(a) Two-stage reward vs. finite-$N$ LP ceiling")
     ax1.legend(loc="lower right", frameon=True, framealpha=0.95, edgecolor="#CCCCCC",
-               fontsize=6.1, ncol=2, columnspacing=0.8, handletextpad=0.4)
+               fontsize=6.4, ncol=2, columnspacing=0.5, handletextpad=0.35)
 
     # Panel (b): Optimality gap & L1 occupancy convergence vs 1/sqrt(N)
     inv_sqrt = 1.0 / np.sqrt(N)
@@ -136,7 +140,7 @@ def plot_fig5_lp_bridge(fig_dir: Path):
     ax2.set_xlabel(r"$1/\sqrt{N}$ ($N=600$ left $\to$ $N=30$ right)")
     ax2.set_ylabel(r"Relative gap $(R_{\mathrm{LP}} - R)/|R_{\mathrm{LP}}|$ (%)")
     ax2.set_title(r"(b) Empirical gap and $O(1/\sqrt{N})$ convergence")
-    ax2.set_ylim(-3, 166)
+    ax2.set_ylim(-3, 186)
 
     ax2_r = ax2.twinx()
     ax2_r.spines["top"].set_visible(False)
@@ -144,12 +148,12 @@ def plot_fig5_lp_bridge(fig_dir: Path):
                label=rf"$\|\hat{{\mu}}_N - \mu^\star\|_1$ (${l1_0:.3f}\to {l1_1:.3f}$)")
     ax2_r.set_ylabel(r"Occupancy error $\|\hat{\mu}_N - \mu^\star\|_1$", color=ORANGE)
     ax2_r.tick_params(axis="y", colors=ORANGE)
-    ax2_r.set_ylim(0, 0.162)
+    ax2_r.set_ylim(0, 0.165)
 
     h1, l1 = ax2.get_legend_handles_labels()
     h2, l2 = ax2_r.get_legend_handles_labels()
     ax2.legend(h1 + h2, l1 + l2, loc="upper left", frameon=True, framealpha=0.95, edgecolor="#CCCCCC",
-               fontsize=5.8, ncol=2, columnspacing=0.6, handletextpad=0.4)
+               fontsize=6.2, ncol=2, columnspacing=0.45, handletextpad=0.35)
 
     out = fig_dir / "fig_theory_lp_bridge.pdf"
     fig.savefig(out, bbox_inches="tight")
@@ -157,9 +161,20 @@ def plot_fig5_lp_bridge(fig_dir: Path):
     print(f"Saved {out}")
 
 
+def _two_sided_wilcoxon(raw: pd.DataFrame, dist: str, eps: float, col: str) -> float:
+    """Exact two-sided paired Wilcoxon p-value comparing Exit-Prob VoU vs. Severity VoU."""
+    a = raw[(raw.dist == dist) & (raw.eps == eps) & (raw.policy == "Exit-Prob VoU")].sort_values("window_id")
+    b = raw[(raw.dist == dist) & (raw.eps == eps) & (raw.policy == "Severity VoU")].sort_values("window_id")
+    diff = a[col].to_numpy() - b[col].to_numpy()
+    nz = diff[diff != 0]
+    return float(wilcoxon(nz, alternative="two-sided").pvalue) if len(nz) > 0 else 1.0
+
+
 def plot_fig6_volatile_crossover(fig_dir: Path):
     df = pd.read_csv(DOCS / "exp4_volatile_summary.csv")
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.6, 3.05), constrained_layout=True)
+    raw = pd.read_csv(DOCS / "exp4_volatile_raw.csv")
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(8.2, 2.60), constrained_layout=True)
+    fig.set_constrained_layout_pads(w_pad=0.08, wspace=0.06)
 
     pol_styles = [
         ("Exit-Prob VoU", BLUE, "o", "-", "Exit-Prob VoU (default)"),
@@ -176,38 +191,44 @@ def plot_fig6_volatile_crossover(fig_dir: Path):
         ci = s["loss_ci95"].to_numpy()
         ax1.errorbar(x, y, yerr=ci, color=col, marker=mk, linestyle=ls, linewidth=1.9, markersize=5, capsize=3, label=lab)
     ax1.axvline(0.65, color=GRAY, linestyle="--", linewidth=1.0, alpha=0.8)
-    ax1.annotate(r"Parity ($\varepsilon \leq 0.65$)", xy=(0.18, 0.062), fontsize=7.8, color=DARK)
+    ax1.annotate(r"Parity ($\varepsilon \leq 0.65$)", xy=(0.24, 0.035), fontsize=8.2, color=DARK)
     row_g10 = g[(g.policy == "Severity VoU") & (g.eps == 1.0)].iloc[0]
+    p_g10_loss = _two_sided_wilcoxon(raw, "gaussian", 1.0, "loss_mean")
+    p_g10_max = _two_sided_wilcoxon(raw, "gaussian", 1.0, "overshoot_max")
     ax1.annotate(
-        rf"$\varepsilon=1.0$: $p_{{\mathrm{{loss}}}}={row_g10['p_sev_better_loss']:.3f}$" + "\n" + rf"$p_{{\max}}={row_g10['p_sev_better_max']:.3f}$",
-        xy=(1.0, float(row_g10["loss_mean"])), xytext=(0.82, 0.011),
+        rf"$\varepsilon=1.0$: $p_{{\mathrm{{loss}}}}={p_g10_loss:.3f}$" + "\n" + rf"$p_{{\max}}={p_g10_max:.3f}$",
+        xy=(1.0, float(row_g10["loss_mean"])), xytext=(0.76, 0.008),
         arrowprops=dict(arrowstyle="->", color=GREEN, lw=1.1),
-        fontsize=7.3, color=GREEN,
+        fontsize=8.0, color=GREEN,
     )
-    ax1.set_title(r"(a) Gaussian field: loss vs. volatility $\varepsilon$")
-    ax1.set_xlabel(r"Innovation-to-distance scale $\varepsilon = \sigma_{\omega}/(u-\mu_{\mathrm{base}})$")
-    ax1.set_ylabel(r"Safety-critical loss $J$ ($\downarrow$)")
-    ax1.legend(loc="upper left", frameon=True, framealpha=0.92, edgecolor="#CCCCCC", fontsize=7.5)
+    ax1.set_title(r"(a) Gaussian field: loss vs. volatility $\varepsilon$", fontsize=10.2)
+    ax1.set_xlabel(r"Innovation-to-distance scale $\varepsilon = \sigma_{\omega}/(u-\mu_{\mathrm{base}})$", fontsize=9.8)
+    ax1.set_ylabel(r"Safety-critical loss $J$ ($\downarrow$)", fontsize=9.8)
+    ax1.tick_params(labelsize=8.8)
+    ax1.legend(loc="upper left", frameon=True, framealpha=0.92, edgecolor="#CCCCCC", fontsize=8.2)
 
-    # Panel (b): Student-t P99 overshoot vs eps
+    # Panel (b): Student-t worst-case overshoot vs eps
     st = df[df.dist == "student_t"]
     for pol, col, mk, ls, lab in pol_styles:
         s = st[st.policy == pol].sort_values("eps")
         x = s["eps"].to_numpy()
-        y = s["overshoot_p99"].to_numpy()
+        y = s["overshoot_max"].to_numpy()
         ax2.plot(x, y, color=col, marker=mk, linestyle=ls, linewidth=1.9, markersize=5, label=lab)
-    row_t10 = st[(st.policy == "Severity VoU") & (st.eps == 1.0)].iloc[0]
     row_t14 = st[(st.policy == "Severity VoU") & (st.eps == 1.4)].iloc[0]
+    p_t14_max = _two_sided_wilcoxon(raw, "student_t", 1.4, "overshoot_max")
     ax2.annotate(
-        rf"$\varepsilon=1.0$ ($p={row_t10['p_sev_better_p99']:.3f}$)" + "\n" + rf"$\varepsilon=1.4$ ($p={row_t14['p_sev_better_p99']:.3f}$)",
-        xy=(1.4, float(row_t14["overshoot_p99"])), xytext=(0.45, 0.28),
+        rf"$\varepsilon=1.4$: $\max$ {float(row_t14['overshoot_max']):.2f} ($p={p_t14_max:.3f}$)"
+        + "\n" + rf"P99 over.: {float(row_t14['overshoot_p99']):.4f}$^\circ$C vs. 0.0055$^\circ$C",
+        xy=(1.4, float(row_t14["overshoot_max"])), xytext=(0.14, 5.2),
         arrowprops=dict(arrowstyle="->", color=GREEN, lw=1.1),
-        fontsize=7.5, color=GREEN,
+        fontsize=8.0, color=GREEN,
+        bbox=dict(boxstyle="round,pad=0.15", facecolor="white", edgecolor="none", alpha=0.88),
     )
-    ax2.set_title(r"(b) Heavy-tailed Student-$t$ ($\nu=3$): P99 overshoot")
-    ax2.set_xlabel(r"Innovation-to-distance scale $\varepsilon$")
-    ax2.set_ylabel(r"P99 overshoot exceedance ($^\circ$C)")
-    ax2.legend(loc="upper left", frameon=True, framealpha=0.92, edgecolor="#CCCCCC", fontsize=7.5)
+    ax2.set_title(r"(b) Student-$t$ ($\nu=3$): worst-case overshoot", fontsize=10.2)
+    ax2.set_xlabel(r"Innovation-to-distance scale $\varepsilon$", fontsize=9.8)
+    ax2.set_ylabel(r"Worst-case overshoot ($^\circ$C)", fontsize=9.8)
+    ax2.tick_params(labelsize=8.8)
+    ax2.legend(loc="upper left", frameon=True, framealpha=0.92, edgecolor="#CCCCCC", fontsize=8.2)
 
     out = fig_dir / "fig_volatile_crossover.pdf"
     fig.savefig(out, bbox_inches="tight")
@@ -219,7 +240,7 @@ def plot_fig7_channel_energy(fig_dir: Path):
     df_ch = pd.read_csv(DOCS / "exp3b_correlated_fading_summary.csv")
     df_en = pd.read_csv(DOCS / "exp5_energy_pareto.csv")
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(8.6, 3.65), constrained_layout=True)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(8.6, 2.85), constrained_layout=True)
 
     # Panel (a): Correlated fading rho_ch
     styles_ch = [
@@ -238,11 +259,12 @@ def plot_fig7_channel_energy(fig_dir: Path):
         if pol in ("CAW-VoU", "MaxAoI"):
             ax1.fill_between(x, np.maximum(y - ci, 0.0), y + ci, color=col, alpha=0.14)
     ax1.set_xticks([0.0, 0.3, 0.6, 0.9])
-    ax1.set_title(r"(a) Robustness to spatially correlated fading $\rho_{\mathrm{ch}}$")
-    ax1.set_xlabel(r"Cross-link correlation $\rho_{\mathrm{ch}}$")
-    ax1.set_ylabel(r"Safety-critical loss $J$ ($\downarrow$)")
+    ax1.set_title(r"(a) Robustness to spatially correlated fading $\rho_{\mathrm{ch}}$", fontsize=10.2)
+    ax1.set_xlabel(r"Cross-link correlation $\rho_{\mathrm{ch}}$", fontsize=9.8)
+    ax1.set_ylabel(r"Safety-critical loss $J$ ($\downarrow$)", fontsize=9.8)
+    ax1.tick_params(labelsize=8.8)
     ax1.set_ylim(bottom=0.0)
-    ax1.legend(loc="upper left", frameon=True, framealpha=0.92, edgecolor="#CCCCCC", fontsize=7.8)
+    ax1.legend(loc="upper left", frameon=True, framealpha=0.92, edgecolor="#CCCCCC", fontsize=8.2)
 
     # Panel (b): Energy-Loss Pareto (CC2420 + 2 uW WuR)
     caw_rows = df_en[df_en.config.str.startswith("CAW-VoU")].sort_values("energy_mj_per_slot")
@@ -255,18 +277,18 @@ def plot_fig7_channel_energy(fig_dir: Path):
 
     ax2.plot(caw_rows["energy_mj_per_slot"], caw_rows["loss_mean"], color=BLUE, marker="o", linewidth=2.1,
              markersize=5.8, label=r"CAW-VoU ($B_{\mathrm{pr}}\in\{2,4,6,8\}, B_{\mathrm{pay}}=4$)")
-    caw_offsets = {2: (-18, -12), 4: (-16, -15), 6: (-22, 8), 8: (7, 5)}
+    caw_offsets = {2: (-26, -12), 4: (-10, 12), 6: (6, 9), 8: (7, -6)}
     for _, r in caw_rows.iterrows():
         bp = int(r["b_probe"])
         dx, dy = caw_offsets.get(bp, (5, 5))
         ax2.annotate(f"({bp},{int(r['b_payload'])})",
                      (r["energy_mj_per_slot"], r["loss_mean"]),
                      textcoords="offset points", xytext=(dx, dy),
-                     fontsize=7.6, color=BLUE, fontweight="bold" if bp == 4 else "normal")
+                     fontsize=8.2, color=BLUE, fontweight="bold" if bp == 4 else "normal")
 
     ax2.plot(one_rows["energy_mj_per_slot"], one_rows["loss_mean"], color=GREEN, marker="s", linestyle="--",
              linewidth=1.8, markersize=5.2, label=r"1-Stage VoU ($B_{\mathrm{pr}}=0, B_{\mathrm{pay}}\in\{4,6,8\}$)")
-    one_offsets = {4: (-20, 7), 6: (-18, 8), 8: (5, -13)}
+    one_offsets = {4: (-22, 8), 6: (-4, -15), 8: (-4, -16)}
     for _, r in one_rows.iterrows():
         bpay = int(r["b_payload"])
         dx, dy = one_offsets.get(bpay, (4, 6))
@@ -274,7 +296,7 @@ def plot_fig7_channel_energy(fig_dir: Path):
                      (r["energy_mj_per_slot"], r["loss_mean"]),
                      textcoords="offset points", xytext=(dx, dy),
                      arrowprops=dict(arrowstyle="-", color=GREEN, lw=0.8) if bpay == 8 else None,
-                     fontsize=7.4, color=GREEN)
+                     fontsize=8.2, color=GREEN)
 
     e_caw = float(caw_rows[caw_rows.b_probe == 4]["energy_mj_per_slot"].iloc[0])
     l_caw = float(caw_rows[caw_rows.b_probe == 4]["loss_mean"].iloc[0])
@@ -283,9 +305,9 @@ def plot_fig7_channel_energy(fig_dir: Path):
 
     ax2.scatter(all_push["energy_mj_per_slot"], all_push["loss_mean"], color=DARK, marker="*", s=125, zorder=5,
                 label=r"All-Push ($B_{\mathrm{pay}}=30$)")
-    ax2.annotate(f"{sav_pct:.1f}% energy savings\nvs. All-Push (w/ WuR)", xy=(e_caw, l_caw), xytext=(0.262, 0.00175),
+    ax2.annotate(f"{sav_pct:.1f}% energy savings\n(w/ WuR) vs. All-Push", xy=(e_caw, l_caw), xytext=(0.252, 0.0020),
                  arrowprops=dict(arrowstyle="->", color=BLUE, lw=1.2),
-                 fontsize=7.8, color=BLUE)
+                 fontsize=8.4, color=BLUE)
 
     # Iso-energy 2-stage baselines at e_caw
     base_markers = {
@@ -299,12 +321,13 @@ def plot_fig7_channel_energy(fig_dir: Path):
         ax2.scatter([r["energy_mj_per_slot"]], [r["loss_mean"]], color=c, marker=m, s=50, zorder=4, label=lb)
 
     ax2.set_yscale("log")
-    ax2.set_ylim(0.0008, 0.030)
-    ax2.set_title(r"(b) IEEE 802.15.4 / CC2420 energy--safety Pareto")
-    ax2.set_xlabel(r"Mean per-sensor energy per slot (mJ/slot)")
-    ax2.set_ylabel(r"Safety-critical loss $J$ (log scale, $\downarrow$)")
-    ax2.set_xlim(0.170, 0.365)
-    ax2.legend(loc="upper right", frameon=True, framealpha=0.93, edgecolor="#CCCCCC", fontsize=7.3, ncol=1)
+    ax2.set_ylim(0.00050, 0.040)
+    ax2.set_title("(b) IEEE 802.15.4 / CC2420 energy–safety Pareto", fontsize=10.2)
+    ax2.set_xlabel(r"Mean per-sensor energy per slot (mJ/slot)", fontsize=9.8)
+    ax2.set_ylabel(r"Safety-critical loss $J$ (log scale, $\downarrow$)", fontsize=9.8)
+    ax2.tick_params(labelsize=8.8)
+    ax2.set_xlim(0.168, 0.365)
+    ax2.legend(loc="upper right", frameon=True, framealpha=0.93, edgecolor="#CCCCCC", fontsize=7.8, ncol=1)
 
     out = fig_dir / "fig_channel_energy.pdf"
     fig.savefig(out, bbox_inches="tight")
@@ -317,7 +340,7 @@ def plot_fig8_theory_debt(fig_dir: Path):
     df_p3 = pd.read_csv(DOCS / "theory_debt_prop3.csv")
     df_in = pd.read_csv(DOCS / "theory_debt_intel.csv")
 
-    fig, axes = plt.subplots(2, 2, figsize=(7.6, 5.4), constrained_layout=True)
+    fig, axes = plt.subplots(2, 2, figsize=(5.6, 4.05), constrained_layout=True)
 
     # (a) N=30, B=4 adversarial worst-case gap vs w_debt
     ax = axes[0, 0]
@@ -331,11 +354,13 @@ def plot_fig8_theory_debt(fig_dir: Path):
         if gc == 2.0:
             ax.plot(sub["w_debt"], sub["theorem_bound"], color=DARK, marker="^", linestyle="--", linewidth=1.5,
                     label="Theorem 2 bound ($c=2$)")
-    ax.set_title(r"(a) Adversarial gap vs. $w_{\mathrm{debt}}$ ($N=30, B=4$)")
-    ax.set_xlabel(r"Payload debt weight $w_{\mathrm{debt}}^{\mathrm{pay}}$")
-    ax.set_ylabel("Worst-case service gap (slots)")
+    ax.set_title(r"(a) Gap vs. $w_{\mathrm{debt}}$ ($N{=}30, B{=}4$)", fontsize=9.5)
+    ax.set_xlabel(r"Payload debt weight $w_{\mathrm{debt}}^{\mathrm{pay}}$", fontsize=8.8)
+    ax.set_ylabel("Worst gap (slots)", fontsize=8.8)
+    ax.tick_params(labelsize=7.8)
     ax.set_xticks([0.25, 0.5, 1.0, 2.0])
-    ax.legend(loc="upper right", frameon=True, framealpha=0.92, edgecolor="#CCCCCC", fontsize=7.3)
+    ax.set_ylim(15, 270)
+    ax.legend(loc="upper right", frameon=True, framealpha=0.92, edgecolor="#CCCCCC", fontsize=7.0)
 
     # (b) Scaling across (N, B) at w_debt=1.0
     ax = axes[0, 1]
@@ -351,10 +376,12 @@ def plot_fig8_theory_debt(fig_dir: Path):
     ax.bar(x + w, bnd2, width=w, color=GRAY, alpha=0.75, label="Theorem 2 bound ($c=2$)")
     ax.set_xticks(x)
     ax.set_xticklabels(labels)
-    ax.set_title(r"(b) Gap scaling across $(N, B)$ at $w_{\mathrm{debt}}=1.0$")
-    ax.set_xlabel(r"Network configuration $(N, B)$")
-    ax.set_ylabel("Max service gap (slots)")
-    ax.legend(loc="upper left", frameon=True, framealpha=0.92, edgecolor="#CCCCCC", fontsize=7.3)
+    ax.set_title(r"(b) Scaling across $(N, B)$ ($w_{\mathrm{debt}}{=}1$)", fontsize=9.5)
+    ax.set_xlabel(r"Config $(N, B)$", fontsize=8.8)
+    ax.set_ylabel("Max gap (slots)", fontsize=8.8)
+    ax.tick_params(labelsize=8.0)
+    ax.set_ylim(0, 162)
+    ax.legend(loc="upper left", frameon=True, framealpha=0.92, edgecolor="#CCCCCC", fontsize=7.0)
 
     # (c) Proposition 4 bounded deficit wait vs t0
     ax = axes[1, 0]
@@ -368,10 +395,11 @@ def plot_fig8_theory_debt(fig_dir: Path):
         ax.plot(sub["t0"], sub["observed_wait"], color=col, marker=mk, linestyle=ls, linewidth=1.9, label=lab)
         if wd > 1.0:
             ax.plot(sub["t0"], sub["lower_bound"], color=col, linestyle=":", linewidth=1.3, alpha=0.8)
-    ax.set_title(r"(c) Bounded-deficit age dependence (Prop. 4)")
-    ax.set_xlabel(r"System age at starvation start $t_0$ (slots)")
-    ax.set_ylabel("Observed wait (horizon cap 2000)")
-    ax.legend(loc="center left", frameon=True, framealpha=0.92, edgecolor="#CCCCCC", fontsize=7.2)
+    ax.set_title(r"(c) Bounded deficit vs. $t_0$ (Prop. 4)", fontsize=9.5)
+    ax.set_xlabel(r"Start age $t_0$ (slots)", fontsize=8.8)
+    ax.set_ylabel("Wait (cap 2000)", fontsize=8.8)
+    ax.tick_params(labelsize=8.0)
+    ax.legend(loc="center left", frameon=True, framealpha=0.92, edgecolor="#CCCCCC", fontsize=7.0)
 
     # (d) Real Intel 50-window trace: worst_max_age & mean_loss
     ax = axes[1, 1]
@@ -380,33 +408,39 @@ def plot_fig8_theory_debt(fig_dir: Path):
     cols = [GRAY, ORANGE, GREEN, BLUE]
     df_in = df_in.set_index("variant").loc[order].reset_index()
     xi = np.arange(len(order))
+    thm2_ceil = int(df_t2[(df_t2.N == 30) & (df_t2.B == 4) & (df_t2.w_debt == 1.0) & (df_t2.grace_c == 2.0)]["theorem_bound"].iloc[0])
     bars = ax.bar(xi, df_in["worst_max_age"], width=0.52, color=cols, alpha=0.88)
     for idx_b, (b, val) in enumerate(zip(bars, df_in["worst_max_age"])):
-        # Keep the c=0 label cleanly above the y=46 line and red marker
-        y_txt = 66 if idx_b == 2 else val + 6
-        ax.text(b.get_x() + b.get_width() / 2, y_txt, f"{int(val)}", ha="center", va="bottom",
-                fontsize=7.8, bbox=dict(boxstyle="round,pad=0.1", facecolor="white", edgecolor="none", alpha=0.85))
-    ax.axhline(46, color=BLUE, linestyle="--", linewidth=1.2, alpha=0.85, zorder=2, label="Thm. 2 selection gap ($c=2$: 46)")
+        # Annotate observed selection gaps on accum. bars so physical age > ceil is not misread as a violation
+        sel_gap = int(df_in.loc[idx_b, "worst_service_age"])
+        lbl = f"{int(val)}\n(sel. {sel_gap})" if idx_b >= 2 else f"{int(val)}"
+        y_txt = 12 if idx_b == 2 else (val + 14 if idx_b == 3 else val + 6)
+        ax.text(b.get_x() + b.get_width() / 2, y_txt, lbl, ha="center", va="bottom",
+                fontsize=7.2 if idx_b >= 2 else 7.8,
+                bbox=dict(boxstyle="round,pad=0.1", facecolor="white", edgecolor="none", alpha=0.88))
+    ax.axhline(thm2_ceil, color=BLUE, linestyle="--", linewidth=1.2, alpha=0.85, zorder=2,
+               label=f"Thm. 2 gap ($c=2$: {thm2_ceil})")
     ax.set_xticks(xi)
-    ax.set_xticklabels(short, fontsize=7.8)
-    ax.set_ylabel("Worst-case physical age (slots)")
-    ax.set_ylim(0, 290)
-    ax.set_title("(d) Intel 50-window worst age & loss")
+    ax.set_xticklabels(short, fontsize=7.6)
+    ax.set_ylabel("Worst phys. age (slots)", fontsize=8.8)
+    ax.tick_params(axis="y", labelsize=8.0)
+    ax.set_ylim(0, 355)
+    ax.set_title("(d) Intel 50-win. age & loss", fontsize=9.5)
 
     ax_r = ax.twinx()
     ax_r.spines["top"].set_visible(False)
     ax_r.plot(xi, df_in["mean_loss"], color=RED, marker="D", linewidth=1.8, markersize=5.5, label="Mean Loss")
-    ax_r.set_ylabel(r"Mean safety-critical loss ($\downarrow$)", color=RED)
-    ax_r.tick_params(axis="y", colors=RED)
-    ax_r.set_ylim(0, 0.0145)
-    offsets = [(0, -14), (0, 11), (0, -14), (0, -13)]
+    ax_r.set_ylabel(r"Mean loss ($\downarrow$)", color=RED, fontsize=8.8)
+    ax_r.tick_params(axis="y", colors=RED, labelsize=8.0)
+    ax_r.set_ylim(0, 0.0175)
+    offsets = [(0, -14), (0, 11), (0, 12), (0, 11)]
     for idx, val in enumerate(df_in["mean_loss"]):
         ax_r.annotate(f"{val:.4f}", (xi[idx], val), textcoords="offset points", xytext=offsets[idx],
-                      ha="center", va="center", fontsize=7.2, color=RED,
+                      ha="center", va="center", fontsize=7.4, color=RED,
                       bbox=dict(boxstyle="round,pad=0.12", facecolor="white", edgecolor="none", alpha=0.88))
     h1, l1 = ax.get_legend_handles_labels()
     h2, l2 = ax_r.get_legend_handles_labels()
-    ax.legend(h1 + h2, l1 + l2, loc="upper right", frameon=True, framealpha=0.92, edgecolor="#CCCCCC", fontsize=7.0)
+    ax.legend(h1 + h2, l1 + l2, loc="upper right", frameon=True, framealpha=0.92, edgecolor="#CCCCCC", fontsize=6.8)
 
     out = fig_dir / "fig_theory_debt.pdf"
     fig.savefig(out, bbox_inches="tight")

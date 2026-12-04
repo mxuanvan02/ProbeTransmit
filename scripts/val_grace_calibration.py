@@ -16,9 +16,8 @@ from probe_transmit import safety  # noqa: E402
 from probe_transmit.channel import CHANNELS  # noqa: E402
 from probe_transmit.data import expand_virtual_loops, select_nonoverlapping_heldout_starts  # noqa: E402
 from probe_transmit.forecast import AR1Model  # noqa: E402
-from probe_transmit.policies import DebtAwarePayload, TwoStagePolicy, VoUProbe  # noqa: E402
+from probe_transmit.policies import DebtAwarePayload, TwoStagePolicy, VoUProbe, make_caw_vou_policy  # noqa: E402
 from probe_transmit.simulator import run_window  # noqa: E402
-from new_algorithm import CorrVoUProbe  # noqa: E402
 
 
 def eval_cfg(data, ar, starts, b, dmode, grace_mult, w_pr, w_pay, seed_base=90000):
@@ -30,10 +29,13 @@ def eval_cfg(data, ar, starts, b, dmode, grace_mult, w_pr, w_pay, seed_base=9000
             pol = TwoStagePolicy("vou", VoUProbe(lambda_safety=6.0), DebtAwarePayload(V=1.0, w_debt=0.0))
             dm = "bounded"
         else:
-            pol = TwoStagePolicy(
-                "caw",
-                CorrVoUProbe(corr=None, lambda_safety=6.0, w_debt=w_pr, metadata_noise_std=0.25, use_correlation_credit=False),
-                DebtAwarePayload(V=1.0, w_debt=w_pay),
+            pol = make_caw_vou_policy(
+                label="caw",
+                lambda_safety=6.0,
+                h=4,
+                w_debt_pr=w_pr,
+                w_debt_pay=w_pay,
+                metadata_noise_std=0.25,
             )
             dm = dmode
         m = run_window(
@@ -80,7 +82,7 @@ def main():
         data_n = expand_virtual_loops(intel, N) if N > 30 else intel
         trn = data_n[:2000]
         arn = AR1Model.fit(trn)
-        arn.set_empirical_residuals(trn[1:] - (trn[:-1] * arn.alpha + arn.beta))
+        arn.fit_empirical_residuals(trn, h_max=4)
         print(f"\n=== Intel Validation [2000,6000) N={N}, B={b}/{b} ===")
         for lab, dm, c, wpr, wpay in cfgs:
             l, ms, rm, ag, jn = eval_cfg(data_n, arn, val_starts, b, dm, c, wpr, wpay)

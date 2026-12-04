@@ -26,9 +26,14 @@ from probe_transmit import safety  # noqa: E402
 from probe_transmit.channel import CHANNELS, ChannelParams  # noqa: E402
 from probe_transmit.data import select_nonoverlapping_heldout_starts  # noqa: E402
 from probe_transmit.forecast import AR1Model  # noqa: E402
-from probe_transmit.policies import DebtAwarePayload, TwoStagePolicy, VoUProbe, build  # noqa: E402
+from probe_transmit.policies import (  # noqa: E402
+    DebtAwarePayload,
+    TwoStagePolicy,
+    VoUProbe,
+    build,
+    make_caw_vou_policy,
+)
 from probe_transmit.simulator import run_window  # noqa: E402
-from new_algorithm import CorrVoUProbe  # noqa: E402
 from policies.maxweight_baseline import make_maxweight_policy  # noqa: E402
 from policies.sota_recent_baselines import make_sota_policy  # noqa: E402
 
@@ -80,6 +85,27 @@ def load_intel_connectivity_channel(path: Path, n: int = 30) -> tuple[ChannelPar
     return ch, prr_vec
 
 
+def _holm_bonferroni(pvals: list[float]) -> list[float]:
+    valid = [(i, p) for i, p in enumerate(pvals) if p is not None and not np.isnan(p)]
+    out = [np.nan] * len(pvals)
+    m = len(valid)
+    running_max = 0.0
+    for rank, (idx, p) in enumerate(sorted(valid, key=lambda x: x[1])):
+        adj = min(1.0, (m - rank) * float(p))
+        running_max = max(running_max, adj)
+        out[idx] = running_max
+    return out
+
+
+def _two_sided_wilcoxon(a: np.ndarray, b: np.ndarray) -> tuple[float, int, int]:
+    d = np.asarray(a, dtype=float) - np.asarray(b, dtype=float)
+    w = int(np.sum(d < -1e-12))
+    l = int(np.sum(d > 1e-12))
+    nz = d[np.abs(d) > 1e-12]
+    p = float(stats.wilcoxon(nz, alternative="two-sided")[1]) if nz.size > 0 else 1.0
+    return p, w, l
+
+
 def main():
     docs = ROOT / "docs"
     docs.mkdir(exist_ok=True)
@@ -87,12 +113,12 @@ def main():
     safety.SAFE_MIN, safety.SAFE_MAX, safety.RANGE = 18.0, 32.0, 14.0
     train = intel[:2000]
     ar = AR1Model.fit(train)
-    ar.set_empirical_residuals(train[1:] - (train[:-1] * ar.alpha + ar.beta))
+    ar.fit_empirical_residuals(train, h_max=4)
     starts = select_nonoverlapping_heldout_starts(len(intel), 6000, HORIZON, 50)
 
     policies = [
-        ("CAW-VoU", lambda: TwoStagePolicy("CAW-VoU", CorrVoUProbe(corr=None, lambda_safety=6.0, w_debt=0.05, metadata_noise_std=MNOISE, use_correlation_credit=False), DebtAwarePayload(V=1.0, w_debt=1.0)), "accumulating", GRACE_C),
-        ("CAW-VoU (bounded)", lambda: TwoStagePolicy("CAW-VoU-bnd", CorrVoUProbe(corr=None, lambda_safety=6.0, w_debt=0.05, metadata_noise_std=MNOISE, use_correlation_credit=False), DebtAwarePayload(V=1.0, w_debt=1.0)), "bounded", 0.0),
+        ("CAW-VoU", lambda: make_caw_vou_policy("CAW-VoU"), "accumulating", GRACE_C),
+        ("CAW-VoU (bounded)", lambda: make_caw_vou_policy("CAW-VoU-bnd"), "bounded", 0.0),
         ("VoU", lambda: TwoStagePolicy("VoU", VoUProbe(lambda_safety=6.0), DebtAwarePayload(V=1.0, w_debt=0.0)), "bounded", 0.0),
         ("MaxAoI", lambda: build("max_aoi"), "accumulating", GRACE_C),
         ("AoII-belief", lambda: build("aoii", w_vio=1.0, h=4), "accumulating", GRACE_C),
@@ -125,14 +151,15 @@ def main():
         l = sub["loss_mean"].to_numpy()
         mv = sub["missed_violation_pct"].to_numpy()
         rm = sub["rmse_mean"].to_numpy()
-        p = np.nan if pname == "CAW-VoU" else float(stats.wilcoxon(ref - l, alternative="less")[1])
+        p, w, lc = (np.nan, 0, 0) if pname == "CAW-VoU" else _two_sided_wilcoxon(ref, l)
         sum_real.append({
-            "policy": pname, "loss_mean": l.mean(), "loss_ci95": _ci95(l),
+            "policy": pname, "loss_mean": l.mean(), "loss_std": float(l.std(ddof=1)), "loss_ci95": _ci95(l),
             "missed_vio_mean": mv.mean(), "missed_vio_ci95": _ci95(mv),
             "rmse_mean": rm.mean(), "payload_success_pct": sub["payload_success_pct"].mean(),
-            "p_vs_caw": p,
+            "p_vs_caw": p, "win": w, "loss_cnt": lc,
         })
     df_real_sum = pd.DataFrame(sum_real)
+    df_real_sum["p_holm"] = _holm_bonferroni(df_real_sum["p_vs_caw"].tolist())
     df_real.to_csv(docs / "exp3a_intel_connectivity_raw.csv", index=False)
     df_real_sum.to_csv(docs / "exp3a_intel_connectivity_summary.csv", index=False)
     print("\n=== EXP3A EMPIRICAL INTEL CONNECTIVITY CHANNEL ===")
@@ -144,7 +171,7 @@ def main():
     for rho_ch in [0.0, 0.3, 0.6, 0.9]:
         for wi, start in enumerate(starts):
             seed = SEED_BASE + wi * SEED_STEP
-            for pname, fac, dm, gm in policies[:6]:  # CAW-VoU, bounded, VoU, MaxAoI, AoII-belief, MaxWeight-VoU
+            for pname, fac, dm, gm in policies[:6]:
                 m = run_window(
                     data=intel, ar=ar, channel=ch_sb, policy=fac(),
                     start=int(start), horizon=HORIZON, seed=seed,
@@ -158,17 +185,21 @@ def main():
     for rho_ch in [0.0, 0.3, 0.6, 0.9]:
         grp = df_corr[df_corr.rho_ch == rho_ch]
         ref_c = grp[grp.policy == "CAW-VoU"].sort_values("window_id")["loss_mean"].to_numpy()
+        blk = []
         for pname, _, _, _ in policies[:6]:
             sub = grp[grp.policy == pname].sort_values("window_id")
             l = sub["loss_mean"].to_numpy()
             mv = sub["missed_violation_pct"].to_numpy()
-            p = np.nan if pname == "CAW-VoU" else float(stats.wilcoxon(ref_c - l, alternative="less")[1])
-            sum_corr.append({
+            p, w, lc = (np.nan, 0, 0) if pname == "CAW-VoU" else _two_sided_wilcoxon(ref_c, l)
+            blk.append({
                 "rho_ch": rho_ch, "policy": pname,
                 "loss_mean": l.mean(), "loss_ci95": _ci95(l),
                 "missed_vio_mean": mv.mean(), "missed_vio_ci95": _ci95(mv),
-                "rmse_mean": sub["rmse_mean"].mean(), "p_vs_caw": p,
+                "rmse_mean": sub["rmse_mean"].mean(), "p_vs_caw": p, "win": w, "loss_cnt": lc,
             })
+        for r, ph in zip(blk, _holm_bonferroni([x["p_vs_caw"] for x in blk])):
+            r["p_holm"] = ph
+        sum_corr.extend(blk)
     df_corr_sum = pd.DataFrame(sum_corr)
     df_corr.to_csv(docs / "exp3b_correlated_fading_raw.csv", index=False)
     df_corr_sum.to_csv(docs / "exp3b_correlated_fading_summary.csv", index=False)

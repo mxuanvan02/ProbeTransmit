@@ -23,9 +23,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from probe_transmit import safety  # noqa: E402
 from probe_transmit.channel import CHANNELS  # noqa: E402
 from probe_transmit.forecast import AR1Model  # noqa: E402
-from probe_transmit.policies import DebtAwarePayload, TwoStagePolicy  # noqa: E402
+from probe_transmit.policies import make_caw_vou_policy  # noqa: E402
 from probe_transmit.simulator import run_window  # noqa: E402
-from new_algorithm import CorrVoUProbe  # noqa: E402
 
 SEED_BASE = 50260
 HORIZON = 240
@@ -76,7 +75,7 @@ def main():
             eps_tag = int(round(eps * 100))
             train_data, _ = generate_panel(dist, eps, length=2000, seed=7700 + eps_tag * 1000 + (0 if dist == "gaussian" else 500))
             ar = AR1Model.fit(train_data)
-            ar.set_empirical_residuals(train_data[1:] - (train_data[:-1] * ar.alpha + ar.beta))
+            ar.fit_empirical_residuals(train_data, h_max=4)
             for wi in range(N_WIN):
                 traj, _ = generate_panel(dist, eps, length=BURN + HORIZON + 2, seed=880000 + eps_tag * 100 + wi + (0 if dist == "gaussian" else 50000))
                 seed = SEED_BASE + wi * 17
@@ -85,15 +84,7 @@ def main():
                     ("Severity VoU", "severity", 6.0),
                     ("ev-cost VoU", "ev_cost", 6.0),
                 ]:
-                    pol = TwoStagePolicy(
-                        lab,
-                        CorrVoUProbe(
-                            corr=None, lambda_safety=6.0, w_debt=0.05,
-                            metadata_noise_std=0.25, use_correlation_credit=False,
-                            vou_mode=vmode, rho=rho,
-                        ),
-                        DebtAwarePayload(V=1.0, w_debt=1.0),
-                    )
+                    pol = make_caw_vou_policy(lab, vou_mode=vmode, rho=rho)
                     m = run_window(
                         data=traj, ar=ar, channel=ch, policy=pol,
                         start=BURN, horizon=HORIZON, seed=seed,
@@ -116,9 +107,12 @@ def main():
             o99 = sub["overshoot_p99"].to_numpy()
             omx = sub["overshoot_max"].to_numpy()
             mv = sub["missed_violation_pct"].to_numpy()
-            p_l = np.nan if pol == "Exit-Prob VoU" else float(stats.wilcoxon(l, ref_l, alternative="less")[1]) if not np.allclose(l, ref_l) else 1.0
-            p_o = np.nan if pol == "Exit-Prob VoU" else float(stats.wilcoxon(o99, ref_o, alternative="less")[1]) if not np.allclose(o99, ref_o) else 1.0
-            p_m = np.nan if pol == "Exit-Prob VoU" else float(stats.wilcoxon(omx, ref_m, alternative="less")[1]) if not np.allclose(omx, ref_m) else 1.0
+            nz_l = (l - ref_l)[np.abs(l - ref_l) > 1e-12]
+            nz_o = (o99 - ref_o)[np.abs(o99 - ref_o) > 1e-12]
+            nz_m = (omx - ref_m)[np.abs(omx - ref_m) > 1e-12]
+            p_l = np.nan if pol == "Exit-Prob VoU" else (float(stats.wilcoxon(nz_l, alternative="two-sided")[1]) if nz_l.size > 0 else 1.0)
+            p_o = np.nan if pol == "Exit-Prob VoU" else (float(stats.wilcoxon(nz_o, alternative="two-sided")[1]) if nz_o.size > 0 else 1.0)
+            p_m = np.nan if pol == "Exit-Prob VoU" else (float(stats.wilcoxon(nz_m, alternative="two-sided")[1]) if nz_m.size > 0 else 1.0)
             summ.append({
                 "dist": dist, "eps": eps, "policy": pol,
                 "loss_mean": l.mean(), "loss_ci95": _ci95(l),
