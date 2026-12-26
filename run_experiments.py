@@ -1,0 +1,563 @@
+"""
+Run all Reviewer-1 & Editor revision experiments deterministically and export
+results to code/results/ (JSON + CSV).
+
+Experiments:
+  Suite A (R1.2): Non-ideal & mismatched-model stress tests (50 paired seeds)
+      A1: Nonlinear threshold-coupled dynamics (tanh/runaway drift + Student-t3)
+      A2: Nonstationary post-training regime drift (+3.0 C mean shift, 2x var)
+      A3: Deliberate AR(1) parameter mismatch (alpha +/- 0.15, sigma_w x 0.5 / 2.0)
+      A4: Physical-state-dependent channel failures (-0.40 p_ok during excursions)
+  Suite B (R1.3): Grace-debt vs. critical-exit multi-excursion delay stress test
+      + Exact adversarial selection-gap verification for Theorem 2 (Fig. 8 replacement)
+  Suite C (R1.5): Hardware/software profiling, per-component latency breakdown,
+      p95/p99 latency, tracemalloc peak memory, scalability N in [30..1000],
+      and CC2420 WuR radio-energy parameter sensitivity (Fig. 7 replacement).
+"""
+
+from __future__ import annotations
+import csv
+import json
+import math
+import os
+import platform
+import subprocess
+import sys
+import tracemalloc
+from dataclasses import asdict
+from typing import Dict, List, Tuple
+import numpy as np
+
+from caw_vou_sim import (
+    FittedModel,
+    SimConfig,
+    bootstrap_ci_95,
+    fit_ar1_and_ecdf,
+    holm_adjust,
+    simulate_window,
+    t_ci_95,
+    top_b_with_age_tiebreak,
+    wilcoxon_signed_rank,
+)
+
+RESULTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results")
+os.makedirs(RESULTS_DIR, exist_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# Trace generators for Suite A (all deterministic given rng)
+# ---------------------------------------------------------------------------
+
+def gen_base_ar1_t3(T: int, N: int, rng: np.random.Generator,
+                    alpha_range=(0.94, 0.985), base_mean_range=(21.0, 29.5),
+                    sigma_w_range=(0.22, 0.45), df: float = 3.0) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Generate realistic multi-sensor temperature traces with Student-t3 innovations."""
+    alpha = rng.uniform(alpha_range[0], alpha_range[1], size=N)
+    mu_eq = rng.uniform(base_mean_range[0], base_mean_range[1], size=N)
+    beta = (1.0 - alpha) * mu_eq
+    sigma_w = rng.uniform(sigma_w_range[0], sigma_w_range[1], size=N)
+    # Unit-variance Student-t_df: t_df / sqrt(df / (df - 2))
+    scale_t = math.sqrt((df - 2.0) / df)
+    X = np.empty((T, N), dtype=np.float64)
+    X[0] = mu_eq + rng.normal(0.0, 0.5, size=N)
+    for t in range(1, T):
+        eps = rng.standard_t(df, size=N) * scale_t * sigma_w
+        X[t] = alpha * X[t - 1] + beta + eps
+    return X, alpha, beta, sigma_w
+
+
+def gen_nonlinear_trace(T: int, N: int, rng: np.random.Generator) -> np.ndarray:
+    """
+    A1: Nonlinear thermal dynamics with sinusoidal diurnal forcing and
+    positive-feedback thermal runaway near S_max=32 C, saturated via tanh.
+    """
+    alpha = rng.uniform(0.93, 0.98, size=N)
+    mu_eq = rng.uniform(21.5, 29.0, size=N)
+    sigma_w = rng.uniform(0.25, 0.45, size=N)
+    phase = rng.uniform(0.0, 2 * math.pi, size=N)
+    amp = rng.uniform(0.6, 1.8, size=N)
+    scale_t = math.sqrt(1.0 / 3.0)
+    X = np.empty((T, N), dtype=np.float64)
+    X[0] = mu_eq
+    for t in range(1, T):
+        diurnal = amp * np.sin(2.0 * math.pi * t / 180.0 + phase)
+        target = mu_eq + diurnal
+        # Nonlinear positive feedback when approaching upper boundary (> 29.5 C)
+        runaway = 0.55 * np.maximum(0.0, np.tanh((X[t - 1] - 29.5) / 1.5))
+        # Soft restoration above 36 C to stay physically bounded
+        clamp_back = -0.35 * np.maximum(0.0, X[t - 1] - 35.5)
+        eps = rng.standard_t(3.0, size=N) * scale_t * sigma_w
+        X[t] = alpha * X[t - 1] + (1.0 - alpha) * target + runaway + clamp_back + eps
+    return X
+
+
+def gen_nonstationary_trace(T_train: int, T_test_total: int, rng: np.random.Generator, N: int = 30) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    A2: Stationary training slice, followed by post-training regime drift
+    (+3.0 C upward shift and 2x innovation standard deviation in test).
+    """
+    X_tr, alpha, beta, sigma_w = gen_base_ar1_t3(T_train, N, rng)
+    scale_t = math.sqrt(1.0 / 3.0)
+    X_te = np.empty((T_test_total, N), dtype=np.float64)
+    X_te[0] = X_tr[-1]
+    for t in range(1, T_test_total):
+        # Progressive regime shift + 2x volatility
+        drift_frac = min(1.0, t / 400.0)
+        mu_shift = 3.0 * drift_frac
+        sig_mult = 1.0 + 1.0 * drift_frac  # up to 2x sigma_w
+        eps = rng.standard_t(3.0, size=N) * scale_t * (sigma_w * sig_mult)
+        X_te[t] = alpha * X_te[t - 1] + beta + (1.0 - alpha) * mu_shift + eps
+    return X_tr, X_te
+
+
+def run_suite_a() -> Dict:
+    print("=== Running Suite A: Model-Mismatch & Non-Ideal Stress Tests ===")
+    cfg = SimConfig(N=30, B_pr=4, B_pay=4, T=240)
+    policies = ["CAW-VoU", "CAW-VoU-nodebt", "MaxWeight-VoU", "MaxAoI", "AoII-belief"]
+    n_win = 50
+    seeds = list(range(1000, 1000 + n_win))
+
+    scenarios = {}
+
+    # A1: Nonlinear dynamics
+    rng_a1 = np.random.default_rng(202601)
+    X_a1_all = gen_nonlinear_trace(2000 + n_win * cfg.T, cfg.N, rng_a1)
+    model_a1 = fit_ar1_and_ecdf(X_a1_all[:2000], cfg)
+    scenarios["A1_Nonlinear"] = (X_a1_all[2000:], model_a1, 0.0)
+
+    # A2: Nonstationary drift (+3C mean shift, 2x volatility)
+    rng_a2 = np.random.default_rng(202602)
+    X_a2_tr, X_a2_te = gen_nonstationary_trace(2000, n_win * cfg.T, rng_a2, cfg.N)
+    model_a2 = fit_ar1_and_ecdf(X_a2_tr, cfg)
+    scenarios["A2_Nonstationary"] = (X_a2_te, model_a2, 0.0)
+
+    # A3: Deliberate parameter mismatch (corrupt fitted alpha by -0.15, sigma_w by 0.5x)
+    rng_a3 = np.random.default_rng(202603)
+    X_a3_all, _, _, _ = gen_base_ar1_t3(2000 + n_win * cfg.T, cfg.N, rng_a3)
+    model_a3_true = fit_ar1_and_ecdf(X_a3_all[:2000], cfg)
+    # Deliberately mis-specify alpha (under-persistent) and sigma_w (under-dispersed by 50%)
+    rng_m3 = np.random.default_rng(202633)
+    alpha_mis = np.clip(model_a3_true.alpha - 0.15, 0.50, 0.995)
+    # Keep unconditional mean roughly shifted by beta mismatch too
+    beta_mis = model_a3_true.beta * (1.0 - alpha_mis) / np.maximum(1.0 - model_a3_true.alpha, 1e-4)
+    sigma_mis = model_a3_true.sigma_w * rng_m3.choice([0.5, 1.8], size=cfg.N)
+    model_a3 = FittedModel(
+        alpha=alpha_mis,
+        beta=beta_mis,
+        sigma_w=sigma_mis,
+        ecdfs=model_a3_true.ecdfs,
+        quad_z=model_a3_true.quad_z,
+    )
+    scenarios["A3_ParamMismatch"] = (X_a3_all[2000:], model_a3, 0.0)
+
+    # A4: State-dependent channel failures (-0.40 p_ok during excursions)
+    rng_a4 = np.random.default_rng(202604)
+    X_a4_all, _, _, _ = gen_base_ar1_t3(2000 + n_win * cfg.T, cfg.N, rng_a4)
+    model_a4 = fit_ar1_and_ecdf(X_a4_all[:2000], cfg)
+    scenarios["A4_StateDepChannel"] = (X_a4_all[2000:], model_a4, 0.40)
+
+    suite_a_out = {"seeds": seeds, "N": cfg.N, "B_pr": cfg.B_pr, "B_pay": cfg.B_pay, "T": cfg.T, "scenarios": {}}
+
+    csv_rows = []
+    for sc_name, (X_te, model, sd_drop) in scenarios.items():
+        per_pol_losses: Dict[str, np.ndarray] = {}
+        sc_res = {}
+        for pol in policies:
+            losses, misses, ages, ddelays = [], [], [], []
+            for w_idx, sd in enumerate(seeds):
+                Xw = X_te[w_idx * cfg.T : (w_idx + 1) * cfg.T]
+                m = simulate_window(Xw, model, cfg, policy=pol, seed=sd, state_dep_drop=sd_drop)
+                losses.append(m.mean_loss)
+                misses.append(m.missed_vio_pct)
+                ages.append(m.max_phys_age)
+                ddelays.append(m.det_delay_mean)
+                csv_rows.append({
+                    "scenario": sc_name,
+                    "policy": pol,
+                    "window": w_idx,
+                    "seed": sd,
+                    "loss": m.mean_loss,
+                    "missed_pct": m.missed_vio_pct,
+                    "rmse": m.rmse,
+                    "max_phys_age": m.max_phys_age,
+                    "max_sel_gap_pay": m.max_sel_gap_pay,
+                    "det_delay_mean": m.det_delay_mean,
+                })
+            arr_l = np.asarray(losses)
+            per_pol_losses[pol] = arr_l
+            l_mean, l_ci = t_ci_95(arr_l)
+            _, b_lo, b_hi = bootstrap_ci_95(arr_l, seed=42)
+            m_mean, m_ci = t_ci_95(np.asarray(misses))
+            sc_res[pol] = {
+                "loss_mean": l_mean,
+                "loss_t_ci95": l_ci,
+                "loss_boot_ci95": [b_lo, b_hi],
+                "missed_pct_mean": m_mean,
+                "missed_pct_ci95": m_ci,
+                "max_age_mean": float(np.mean(ages)),
+                "det_delay_mean": float(np.mean(ddelays)),
+            }
+
+        # Paired Wilcoxon + Holm vs CAW-VoU
+        comp_pols = [p for p in policies if p != "CAW-VoU"]
+        raw_ps, wls = [], []
+        for pol in comp_pols:
+            p_val, w, l = wilcoxon_signed_rank(per_pol_losses["CAW-VoU"], per_pol_losses[pol])
+            raw_ps.append(p_val)
+            wls.append((w, l))
+        holm_ps = holm_adjust(raw_ps)
+        for pol, rp, hp, (w, l) in zip(comp_pols, raw_ps, holm_ps, wls):
+            sc_res[pol]["p_wilcoxon"] = rp
+            sc_res[pol]["p_holm"] = hp
+            sc_res[pol]["wins_losses_caw"] = [w, l]
+
+        suite_a_out["scenarios"][sc_name] = sc_res
+        print(f"  {sc_name}:")
+        for pol in policies:
+            r = sc_res[pol]
+            ph = f"p_Holm={r['p_holm']:.2e} ({r['wins_losses_caw'][0]}/{r['wins_losses_caw'][1]})" if pol != "CAW-VoU" else "---"
+            print(f"    {pol:16s} Loss={r['loss_mean']:.5f} +/- {r['loss_t_ci95']:.5f} | Miss={r['missed_pct_mean']:.3f}% | Age={r['max_age_mean']:.1f} | {ph}")
+
+    with open(os.path.join(RESULTS_DIR, "suite_a_raw.csv"), "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(csv_rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(csv_rows)
+    with open(os.path.join(RESULTS_DIR, "suite_a_summary.json"), "w") as f:
+        json.dump(suite_a_out, f, indent=2)
+    return suite_a_out
+
+
+# ---------------------------------------------------------------------------
+# Suite B: Grace-Debt vs. Critical-Exit Multi-Excursion Delay + Thm 2 Check
+# ---------------------------------------------------------------------------
+
+def gen_multi_excursion_trace(T: int, N: int, rng: np.random.Generator, burst_size: int = 5) -> np.ndarray:
+    """
+    Generate a 240-slot trace where most sensors stay quietly mid-band (accumulating debt)
+    while periodic simultaneous bursts of `burst_size` sensors cross S_max=32 C.
+    """
+    X = np.empty((T, N), dtype=np.float64)
+    mu_eq = np.full(N, 24.0)
+    # 10 boundary-prone sensors, 20 quiet mid-band sensors
+    mu_eq[:10] = rng.uniform(28.5, 30.2, size=10)
+    mu_eq[10:] = rng.uniform(22.5, 25.5, size=N - 10)
+    alpha = 0.94
+    X[0] = mu_eq
+    for t in range(1, T):
+        eps = rng.normal(0.0, 0.25, size=N)
+        X[t] = alpha * X[t - 1] + (1.0 - alpha) * mu_eq + eps
+        # Inject simultaneous multi-sensor excursions every 45 slots (after debt builds up)
+        if t in (55, 105, 155, 205):
+            chosen = rng.choice(10, size=min(burst_size, 10), replace=False)
+            X[t, chosen] = rng.uniform(32.8, 35.0, size=len(chosen))
+    return X
+
+
+def run_adversarial_gap_check(N: int, B: int, w_debt: float, c_grace: float,
+                              delta_V: float = 7.0, T_adv: int = 1200) -> Tuple[int, int]:
+    """
+    Worst-case adversarial trajectory: sensor 0 has urgency 0, all other N-1
+    sensors have urgency delta_V. Returns (observed_max_sel_gap, thm2_bound_H).
+    """
+    tau0 = int(math.floor(c_grace * N / B))
+    w_eff = w_debt * B / N
+    K = int(math.floor(delta_V / w_eff)) + 1
+    H = tau0 + K + int(math.floor((N - 1) / B))
+
+    a_sel = np.zeros(N, dtype=np.int64)
+    u = np.full(N, delta_V, dtype=np.float64)
+    u[0] = 0.0
+    max_gap_0 = 0
+    for _ in range(T_adv):
+        a_sel += 1
+        max_gap_0 = max(max_gap_0, int(a_sel[0]))
+        D = np.maximum(a_sel - tau0, 0) * (B / N)
+        scores = u + w_debt * D
+        sel = top_b_with_age_tiebreak(scores, a_sel, B)
+        a_sel[sel] = 0
+    return max_gap_0, H
+
+
+def run_suite_b() -> Dict:
+    print("=== Running Suite B: Grace-Debt vs. Critical-Exit Delay & Theorem 2 Validation ===")
+    base_cfg = SimConfig(N=30, B_pr=4, B_pay=4, T=240)
+    rng_tr = np.random.default_rng(202610)
+    X_tr, _, _, _ = gen_base_ar1_t3(2000, base_cfg.N, rng_tr)
+    model = fit_ar1_and_ecdf(X_tr, base_cfg)
+
+    n_win = 50
+    seeds = list(range(2000, 2000 + n_win))
+    # Pre-generate 50 multi-excursion traces
+    traces = [gen_multi_excursion_trace(base_cfg.T, base_cfg.N, np.random.default_rng(sd + 500), burst_size=5) for sd in seeds]
+
+    sweep_configs = [
+        ("w=0.0 (no debt)", 0.0, 2.0),
+        ("w=0.25, c=2", 0.25, 2.0),
+        ("w=0.50, c=2", 0.50, 2.0),
+        ("w=1.00, c=2 (default)", 1.00, 2.0),
+        ("w=2.00, c=2", 2.00, 2.0),
+        ("w=1.00, c=0 (no grace)", 1.00, 0.0),
+    ]
+
+    delay_results = []
+    for label, w_pay, c_gr in sweep_configs:
+        cfg = SimConfig(N=30, B_pr=4, B_pay=4, T=240, w_debt_pay=w_pay, c_grace=c_gr)
+        losses, misses, dd_means, dd_p95s, dd_maxs, sel_gaps, phys_ages = [], [], [], [], [], [], []
+        for Xw, sd in zip(traces, seeds):
+            m = simulate_window(Xw, model, cfg, policy="CAW-VoU", seed=sd)
+            losses.append(m.mean_loss)
+            misses.append(m.missed_vio_pct)
+            dd_means.append(m.det_delay_mean)
+            dd_p95s.append(m.det_delay_p95)
+            dd_maxs.append(m.det_delay_max)
+            sel_gaps.append(m.max_sel_gap_pay)
+            phys_ages.append(m.max_phys_age)
+        l_m, l_ci = t_ci_95(np.asarray(losses))
+        d_m, d_ci = t_ci_95(np.asarray(dd_means))
+        # Theorem 2 conservative bound
+        if w_pay > 0:
+            w_eff = w_pay * cfg.B_pay / cfg.N
+            H_bound = int(math.floor(c_gr * cfg.N / cfg.B_pay)) + int(math.floor(7.0 / w_eff)) + 1 + (cfg.N - 1) // cfg.B_pay
+        else:
+            H_bound = None
+        row = {
+            "label": label,
+            "w_debt_pay": w_pay,
+            "c_grace": c_gr,
+            "loss_mean": l_m,
+            "loss_ci95": l_ci,
+            "missed_pct_mean": float(np.mean(misses)),
+            "det_delay_mean": d_m,
+            "det_delay_ci95": d_ci,
+            "det_delay_p95_mean": float(np.mean(dd_p95s)),
+            "det_delay_max_overall": int(np.max(dd_maxs)),
+            "max_sel_gap_overall": int(np.max(sel_gaps)),
+            "max_phys_age_mean": float(np.mean(phys_ages)),
+            "thm2_bound_H": H_bound,
+        }
+        delay_results.append(row)
+        print(f"  {label:24s} Loss={l_m:.5f} | DetDelay={d_m:.2f} (p95={row['det_delay_p95_mean']:.2f}, max={row['det_delay_max_overall']}) | SelGap={row['max_sel_gap_overall']} <= {H_bound} | PhysAge={row['max_phys_age_mean']:.1f}")
+
+    # Adversarial Theorem 2 validation across w_debt and (N, B)
+    adv_w = []
+    for w in [0.25, 0.5, 1.0, 2.0]:
+        obs_c0, h_c0 = run_adversarial_gap_check(30, 4, w, 0.0)
+        obs_c2, h_c2 = run_adversarial_gap_check(30, 4, w, 2.0)
+        adv_w.append({"w_debt": w, "obs_c0": obs_c0, "H_c0": h_c0, "obs_c2": obs_c2, "H_c2": h_c2})
+        print(f"  Adv w={w:4.2f}: c=0 obs={obs_c0}<=H={h_c0}, c=2 obs={obs_c2}<=H={h_c2}")
+
+    adv_nb = []
+    for N_v, B_v in [(10, 2), (20, 4), (30, 4), (50, 4), (100, 13)]:
+        obs_c0, h_c0 = run_adversarial_gap_check(N_v, B_v, 1.0, 0.0)
+        obs_c2, h_c2 = run_adversarial_gap_check(N_v, B_v, 1.0, 2.0)
+        adv_nb.append({"N": N_v, "B": B_v, "obs_c0": obs_c0, "H_c0": h_c0, "obs_c2": obs_c2, "H_c2": h_c2})
+        print(f"  Adv (N,B)=({N_v},{B_v}): c=0 obs={obs_c0}<=H={h_c0}, c=2 obs={obs_c2}<=H={h_c2}")
+
+    out_b = {
+        "seeds": seeds,
+        "multi_excursion_delay": delay_results,
+        "adversarial_vs_w": adv_w,
+        "adversarial_vs_nb": adv_nb,
+    }
+    with open(os.path.join(RESULTS_DIR, "suite_b_summary.json"), "w") as f:
+        json.dump(out_b, f, indent=2)
+    return out_b
+
+
+# ---------------------------------------------------------------------------
+# Suite C: Profiling, Memory, Scalability (N up to 1000) & Energy Sensitivity
+# ---------------------------------------------------------------------------
+
+def radio_energy_model(
+    N: int,
+    B_pr: int,
+    B_pay: int,
+    P_wur_uW: float = 2.0,
+    t_wu_ms: float = 2.0,
+    false_wake_prob: float = 0.0,
+    L_pay: int = 75,
+    L_meta: int = 19,
+    L_req: int = 15,
+    L_grant: int = 15,
+    L_ack: int = 11,
+    R_bit: float = 250e3,
+    delta_t: float = 30.0,
+    P_sleep_uW: float = 3.0,
+    P_rx_mW: float = 56.4,
+    P_tx_mW: float = 52.2,
+) -> Tuple[float, float]:
+    """
+    Returns (E_slot_polling_mJ, E_slot_allpush_mJ) per sensor per slot.
+    Includes optional false-wake penalty: false_wake_prob * P_rx * t_wu.
+    """
+    t_wu = t_wu_ms * 1e-3
+    P_sleep = P_sleep_uW * 1e-3  # mW
+    P_wur = P_wur_uW * 1e-3      # mW
+
+    E_pr = (
+        P_rx_mW * t_wu
+        + P_rx_mW * (8.0 * (L_req + L_ack) / R_bit)
+        + P_tx_mW * (8.0 * L_meta / R_bit)
+    )
+    E_pay = (
+        P_rx_mW * t_wu
+        + P_rx_mW * (8.0 * (L_grant + L_ack) / R_bit)
+        + P_tx_mW * (8.0 * L_pay / R_bit)
+    )
+    E_fw = false_wake_prob * P_rx_mW * t_wu
+    # For 1-stage polling (B_pr=0, B_pay<N), WuR is still needed for grants
+    E_slot = (P_sleep + P_wur) * delta_t + (B_pr / N) * E_pr + (B_pay / N) * E_pay + E_fw
+    E_push = (
+        P_sleep * delta_t
+        + P_rx_mW * t_wu
+        + P_tx_mW * (8.0 * L_pay / R_bit)
+        + P_rx_mW * (8.0 * L_ack / R_bit)
+    )
+    return E_slot, E_push
+
+
+def run_suite_c() -> Dict:
+    print("=== Running Suite C: Profiling, Memory, Scalability (N<=1000) & Energy Sensitivity ===")
+    try:
+        cpu_name = subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip()
+    except Exception:
+        cpu_name = platform.processor() or platform.machine()
+
+    env_info = {
+        "cpu": cpu_name,
+        "platform": platform.platform(),
+        "python": sys.version.split()[0],
+        "numpy": np.__version__,
+        "single_threaded": True,
+    }
+
+    # 1. Detailed component & latency profiling at N=30 (200 warm-up + 2000 timed slots)
+    cfg30 = SimConfig(N=30, B_pr=4, B_pay=4, T=2200)
+    rng_p = np.random.default_rng(202620)
+    X_tr30, _, _, _ = gen_base_ar1_t3(2000, 30, rng_p)
+    X_te30, _, _, _ = gen_base_ar1_t3(2200, 30, rng_p)
+    model30 = fit_ar1_and_ecdf(X_tr30, cfg30)
+
+    m_prof = simulate_window(
+        X_te30, model30, cfg30, policy="CAW-VoU", seed=3000,
+        profile_components=True, warmup_slots=200
+    )
+    st = m_prof.slot_times_ms
+    prof_summary = {
+        "N": 30,
+        "B_pr": 4,
+        "B_pay": 4,
+        "warmup_slots": 200,
+        "timed_slots": 2000,
+        "mean_ms": float(np.mean(st)),
+        "median_ms": float(np.median(st)),
+        "p95_ms": float(np.percentile(st, 95)),
+        "p99_ms": float(np.percentile(st, 99)),
+        "components_ms": m_prof.component_times_ms,
+    }
+    print(f"  N=30 Profile: mean={prof_summary['mean_ms']:.3f} ms, p50={prof_summary['median_ms']:.3f}, p95={prof_summary['p95_ms']:.3f}, p99={prof_summary['p99_ms']:.3f}")
+    for ck, cv in m_prof.component_times_ms.items():
+        print(f"    {ck:18s}: {cv:.4f} ms")
+
+    # 2. Scalability & peak memory from N=30 up to N=1000 (proportional B = round(4N/30))
+    scale_Ns = [30, 50, 100, 200, 500, 1000]
+    scale_results = []
+    for N_val in scale_Ns:
+        B_val = max(1, int(round(4.0 * N_val / 30.0)))
+        cfg_s = SimConfig(N=N_val, B_pr=B_val, B_pay=B_val, T=340)  # 100 warmup + 240 timed
+        rng_s = np.random.default_rng(202630 + N_val)
+        # Keep pooled ECDF size realistic (~60,000 residuals for k=1..4 as in Intel T_train=2000, N=30)
+        T_tr_fit = max(250, min(2000, int(60000 // N_val)))
+        X_tr_s, _, _, _ = gen_base_ar1_t3(T_tr_fit, N_val, rng_s)
+        model_s = fit_ar1_and_ecdf(X_tr_s, cfg_s)
+        X_te_s, _, _, _ = gen_base_ar1_t3(340, N_val, rng_s)
+
+        # Uninstrumented timing pass (no tracemalloc overhead)
+        m_s = simulate_window(
+            X_te_s, model_s, cfg_s, policy="CAW-VoU", seed=4000 + N_val,
+            profile_components=True, warmup_slots=100
+        )
+        st_s = m_s.slot_times_ms
+
+        # Separate peak-memory measurement pass
+        tracemalloc.start()
+        _ = simulate_window(
+            X_te_s[:60], model_s, SimConfig(N=N_val, B_pr=B_val, B_pay=B_val, T=60),
+            policy="CAW-VoU", seed=4000 + N_val, profile_components=False, warmup_slots=0
+        )
+        _, peak_bytes = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+
+        # Also measure static model ECDF + state footprint
+        ecdf_bytes = sum(arr.nbytes for arr in model_s.ecdfs)
+        # Also run MaxAoI baseline for loss comparison at each N (10 seeds for N<=200, 5 for N>=500)
+        n_rep = 10 if N_val <= 200 else 5
+        caw_l, maxaoi_l = [], []
+        for r_i in range(n_rep):
+            X_rep_w, _, _, _ = gen_base_ar1_t3(240, N_val, np.random.default_rng(5000 + N_val * 100 + r_i))
+            cfg_eval = SimConfig(N=N_val, B_pr=B_val, B_pay=B_val, T=240)
+            caw_l.append(simulate_window(X_rep_w, model_s, cfg_eval, policy="CAW-VoU", seed=6000 + r_i).mean_loss)
+            maxaoi_l.append(simulate_window(X_rep_w, model_s, cfg_eval, policy="MaxAoI", seed=6000 + r_i).mean_loss)
+
+        row_s = {
+            "N": N_val,
+            "B": B_val,
+            "mean_ms": float(np.mean(st_s)),
+            "p95_ms": float(np.percentile(st_s, 95)),
+            "p99_ms": float(np.percentile(st_s, 99)),
+            "peak_mem_MB": peak_bytes / (1024 * 1024),
+            "ecdf_mem_MB": ecdf_bytes / (1024 * 1024),
+            "caw_loss_mean": float(np.mean(caw_l)),
+            "maxaoi_loss_mean": float(np.mean(maxaoi_l)),
+            "n_eval_runs": n_rep,
+        }
+        scale_results.append(row_s)
+        print(f"  Scale N={N_val:4d} (B={B_val:3d}): mean={row_s['mean_ms']:.3f} ms (p99={row_s['p99_ms']:.3f}), peak_mem={row_s['peak_mem_MB']:.2f} MB | CAW={row_s['caw_loss_mean']:.4f} vs MaxAoI={row_s['maxaoi_loss_mean']:.4f}")
+
+    # 3. Radio energy parameter sensitivity (CC2420 model)
+    energy_configs = [
+        ("Nominal (WuR=2uW, twu=2ms, fw=0)", 2.0, 2.0, 0.0),
+        ("Low-power WuR (0.5uW, 2ms, fw=0)", 0.5, 2.0, 0.0),
+        ("High-power WuR (10uW, 2ms, fw=0)", 10.0, 2.0, 0.0),
+        ("Very high WuR (50uW, 2ms, fw=0)", 50.0, 2.0, 0.0),
+        ("Long wake-up (2uW, 5ms, fw=0)", 2.0, 5.0, 0.0),
+        ("False wakes 5% (2uW, 2ms, fw=0.05)", 2.0, 2.0, 0.05),
+        ("False wakes 15% (2uW, 2ms, fw=0.15)", 2.0, 2.0, 0.15),
+    ]
+    energy_sens = []
+    for label, p_wur, t_wu, fw in energy_configs:
+        e_caw44, e_push = radio_energy_model(30, 4, 4, P_wur_uW=p_wur, t_wu_ms=t_wu, false_wake_prob=fw)
+        e_caw24, _ = radio_energy_model(30, 2, 4, P_wur_uW=p_wur, t_wu_ms=t_wu, false_wake_prob=fw)
+        e_1s08, _ = radio_energy_model(30, 0, 8, P_wur_uW=p_wur, t_wu_ms=t_wu, false_wake_prob=fw)
+        sav_44 = 100.0 * (1.0 - e_caw44 / e_push)
+        sav_24 = 100.0 * (1.0 - e_caw24 / e_push)
+        energy_sens.append({
+            "label": label,
+            "P_wur_uW": p_wur,
+            "t_wu_ms": t_wu,
+            "false_wake_prob": fw,
+            "E_caw_4_4_mJ": e_caw44,
+            "E_caw_2_4_mJ": e_caw24,
+            "E_1stage_0_8_mJ": e_1s08,
+            "E_allpush_mJ": e_push,
+            "savings_4_4_pct": sav_44,
+            "savings_2_4_pct": sav_24,
+        })
+        print(f"  Energy [{label:36s}]: CAW(4,4)={e_caw44:.4f} ({sav_44:+.1f}%), 1Stg(0,8)={e_1s08:.4f}, Push={e_push:.4f} mJ")
+
+    out_c = {
+        "environment": env_info,
+        "profile_N30": prof_summary,
+        "scalability": scale_results,
+        "energy_sensitivity": energy_sens,
+    }
+    with open(os.path.join(RESULTS_DIR, "suite_c_summary.json"), "w") as f:
+        json.dump(out_c, f, indent=2)
+    return out_c
+
+
+if __name__ == "__main__":
+    run_suite_a()
+    run_suite_b()
+    run_suite_c()
+    print("=== All suites finished successfully! ===")
