@@ -1,9 +1,9 @@
 cff-version: 1.2.0
-title: "Threshold-Aware Probe-Then-Transmit Scheduling for Safety-Critical IoT Monitoring"
+title: "Threshold-Aware Probe-Then-Transmit Scheduling for Threshold-Critical IoT Monitoring"
 message: "If you use this software or processed benchmark tables, please cite the associated manuscript."
 type: software
-version: 2.0.0
-date-released: "2026-12-04"
+version: 2.1.0
+date-released: "2026-12-29"
 authors:
   - family-names: Mai
     given-names: Xuan Van
@@ -22,7 +22,7 @@ license: MIT
 keywords:
   - Internet of Things
   - sensor scheduling
-  - safety-critical monitoring
+  - threshold-critical monitoring
   - threshold-aware scheduling
   - channel-aware scheduling
   - value of update

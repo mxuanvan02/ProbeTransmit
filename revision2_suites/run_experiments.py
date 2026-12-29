@@ -1,22 +1,25 @@
 """
-Run all Reviewer-1 & Editor revision experiments deterministically and export
-results to code/results/ (JSON + CSV).
+Run the Revise-2 controlled stress, physical-episode delay, Theorem 1 gap,
+profiling/scaling, and CC2420 WuR energy suites deterministically and export
+results to revision2_suites/results/ (JSON, CSV, and SHA256SUMS.txt).
 
 Experiments:
-  Suite A (R1.2): Non-ideal & mismatched-model stress tests (50 paired seeds)
+  Suite A: Non-ideal & mismatched-model stress tests (50 paired windows)
+      + circular moving-block bootstrap sensitivity (blocks 2, 5, 10; 4000 resamples)
       A1: Nonlinear threshold-coupled dynamics (tanh/runaway drift + Student-t3)
       A2: Nonstationary post-training regime drift (+3.0 C mean shift, 2x var)
-      A3: Deliberate AR(1) parameter mismatch (alpha +/- 0.15, sigma_w x 0.5 / 2.0)
+      A3: Deliberate AR(1) parameter mismatch (alpha - 0.15, sigma_w x 0.5 / 1.8)
       A4: Physical-state-dependent channel failures (-0.40 p_ok during excursions)
-  Suite B (R1.3): Grace-debt vs. critical-exit multi-excursion delay stress test
-      + Exact adversarial selection-gap verification for Theorem 2 (Fig. 8 replacement)
-  Suite C (R1.5): Hardware/software profiling, per-component latency breakdown,
-      p95/p99 latency, tracemalloc peak memory, scalability N in [30..1000],
-      and CC2420 WuR radio-energy parameter sensitivity (Fig. 7 replacement).
+  Suite B: Multi-excursion physical-episode detection sweep (1330 episodes per config)
+      + exact adversarial selection-gap verification for Theorem 1
+  Suite C: Hardware/software profiling, per-component latency breakdown,
+      p95/p99 latency, raw timed slots, tracemalloc peak memory, scalability
+      N in [30..1000], and CC2420 WuR radio-energy parameter sensitivity.
 """
 
 from __future__ import annotations
 import csv
+import hashlib
 import json
 import math
 import os
@@ -24,7 +27,6 @@ import platform
 import subprocess
 import sys
 import tracemalloc
-from dataclasses import asdict
 from typing import Dict, List, Tuple
 import numpy as np
 
@@ -32,6 +34,7 @@ from caw_vou_sim import (
     FittedModel,
     SimConfig,
     bootstrap_ci_95,
+    circular_moving_block_bootstrap_ci_95,
     fit_ar1_and_ecdf,
     holm_adjust,
     simulate_window,
@@ -159,6 +162,7 @@ def run_suite_a() -> Dict:
     suite_a_out = {"seeds": seeds, "N": cfg.N, "B_pr": cfg.B_pr, "B_pay": cfg.B_pay, "T": cfg.T, "scenarios": {}}
 
     csv_rows = []
+    block_boot_rows = []
     for sc_name, (X_te, model, sd_drop) in scenarios.items():
         per_pol_losses: Dict[str, np.ndarray] = {}
         sc_res = {}
@@ -198,7 +202,7 @@ def run_suite_a() -> Dict:
                 "det_delay_mean": float(np.mean(ddelays)),
             }
 
-        # Paired Wilcoxon + Holm vs CAW-VoU
+        # Paired Wilcoxon + Holm vs CAW-VoU + circular moving-block bootstrap sensitivity
         comp_pols = [p for p in policies if p != "CAW-VoU"]
         raw_ps, wls = [], []
         for pol in comp_pols:
@@ -207,9 +211,29 @@ def run_suite_a() -> Dict:
             wls.append((w, l))
         holm_ps = holm_adjust(raw_ps)
         for pol, rp, hp, (w, l) in zip(comp_pols, raw_ps, holm_ps, wls):
+            diff = per_pol_losses[pol] - per_pol_losses["CAW-VoU"]
+            mb_ci = {}
+            for bl in (2, 5, 10):
+                delta_m, lo, hi = circular_moving_block_bootstrap_ci_95(
+                    diff, block_len=bl, n_boot=4000, seed=42
+                )
+                mb_ci[f"block_{bl}"] = [lo, hi]
             sc_res[pol]["p_wilcoxon"] = rp
             sc_res[pol]["p_holm"] = hp
             sc_res[pol]["wins_losses_caw"] = [w, l]
+            sc_res[pol]["paired_diff_mean"] = float(np.mean(diff))
+            sc_res[pol]["moving_block_ci95"] = mb_ci
+            block_boot_rows.append({
+                "scenario": sc_name,
+                "control": pol,
+                "delta_mean": float(np.mean(diff)),
+                "block2_lo": mb_ci["block_2"][0],
+                "block2_hi": mb_ci["block_2"][1],
+                "block5_lo": mb_ci["block_5"][0],
+                "block5_hi": mb_ci["block_5"][1],
+                "block10_lo": mb_ci["block_10"][0],
+                "block10_hi": mb_ci["block_10"][1],
+            })
 
         suite_a_out["scenarios"][sc_name] = sc_res
         print(f"  {sc_name}:")
@@ -222,6 +246,10 @@ def run_suite_a() -> Dict:
         writer = csv.DictWriter(f, fieldnames=list(csv_rows[0].keys()))
         writer.writeheader()
         writer.writerows(csv_rows)
+    with open(os.path.join(RESULTS_DIR, "suite_a_block_bootstrap.csv"), "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(block_boot_rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(block_boot_rows)
     with open(os.path.join(RESULTS_DIR, "suite_a_summary.json"), "w") as f:
         json.dump(suite_a_out, f, indent=2)
     return suite_a_out
@@ -279,7 +307,7 @@ def run_adversarial_gap_check(N: int, B: int, w_debt: float, c_grace: float,
 
 
 def run_suite_b() -> Dict:
-    print("=== Running Suite B: Grace-Debt vs. Critical-Exit Delay & Theorem 2 Validation ===")
+    print("=== Running Suite B: Physical-Episode Detection Sweep & Theorem 1 Validation ===")
     base_cfg = SimConfig(N=30, B_pr=4, B_pay=4, T=240)
     rng_tr = np.random.default_rng(202610)
     X_tr, _, _, _ = gen_base_ar1_t3(2000, base_cfg.N, rng_tr)
@@ -287,7 +315,7 @@ def run_suite_b() -> Dict:
 
     n_win = 50
     seeds = list(range(2000, 2000 + n_win))
-    # Pre-generate 50 multi-excursion traces
+    # Pre-generate 50 multi-excursion traces (fixed physical denominator: 1330 episodes)
     traces = [gen_multi_excursion_trace(base_cfg.T, base_cfg.N, np.random.default_rng(sd + 500), burst_size=5) for sd in seeds]
 
     sweep_configs = [
@@ -300,21 +328,46 @@ def run_suite_b() -> Dict:
     ]
 
     delay_results = []
+    event_rows = []
     for label, w_pay, c_gr in sweep_configs:
         cfg = SimConfig(N=30, B_pr=4, B_pay=4, T=240, w_debt_pay=w_pay, c_grace=c_gr)
-        losses, misses, dd_means, dd_p95s, dd_maxs, sel_gaps, phys_ages = [], [], [], [], [], [], []
-        for Xw, sd in zip(traces, seeds):
-            m = simulate_window(Xw, model, cfg, policy="CAW-VoU", seed=sd)
+        losses, misses, sel_gaps, phys_ages = [], [], [], []
+        cfg_events: List[Dict[str, object]] = []
+        for w_idx, (Xw, sd) in enumerate(zip(traces, seeds)):
+            m = simulate_window(Xw, model, cfg, policy="CAW-VoU", seed=sd, record_episodes=True)
             losses.append(m.mean_loss)
             misses.append(m.missed_vio_pct)
-            dd_means.append(m.det_delay_mean)
-            dd_p95s.append(m.det_delay_p95)
-            dd_maxs.append(m.det_delay_max)
             sel_gaps.append(m.max_sel_gap_pay)
             phys_ages.append(m.max_phys_age)
+            for ev in (m.physical_episodes or []):
+                cfg_events.append(ev)
+                event_rows.append({
+                    "config": label,
+                    "w_debt_pay": w_pay,
+                    "c_grace": c_gr,
+                    "window": w_idx,
+                    "seed": sd,
+                    "trace_seed": sd + 500,
+                    "sensor": ev["sensor"],
+                    "onset_slot": ev["onset_slot"],
+                    "end_slot": ev["end_slot"],
+                    "outcome": ev["outcome"],
+                    "delay": "" if ev["delay"] is None else ev["delay"],
+                    "held_unsafe_at_onset": int(bool(ev["held_unsafe_at_onset"])),
+                })
+
+        det_delays = np.asarray([int(ev["delay"]) for ev in cfg_events if ev["outcome"] == "detected"], dtype=np.float64)
+        n_total = len(cfg_events)
+        n_det = int(len(det_delays))
+        n_ret = sum(1 for ev in cfg_events if ev["outcome"] == "undetected_return")
+        n_cens = sum(1 for ev in cfg_events if ev["outcome"] == "censored")
+        n_held_unsafe = sum(1 for ev in cfg_events if ev["held_unsafe_at_onset"])
+        cond_mean = float(np.mean(det_delays)) if n_det > 0 else 0.0
+        cond_p95 = float(np.percentile(det_delays, 95)) if n_det > 0 else 0.0
+        cond_max = int(np.max(det_delays)) if n_det > 0 else 0
+
         l_m, l_ci = t_ci_95(np.asarray(losses))
-        d_m, d_ci = t_ci_95(np.asarray(dd_means))
-        # Theorem 2 conservative bound
+        # Theorem 1 conservative selection-gap bound
         if w_pay > 0:
             w_eff = w_pay * cfg.B_pay / cfg.N
             H_bound = int(math.floor(c_gr * cfg.N / cfg.B_pay)) + int(math.floor(7.0 / w_eff)) + 1 + (cfg.N - 1) // cfg.B_pay
@@ -327,18 +380,26 @@ def run_suite_b() -> Dict:
             "loss_mean": l_m,
             "loss_ci95": l_ci,
             "missed_pct_mean": float(np.mean(misses)),
-            "det_delay_mean": d_m,
-            "det_delay_ci95": d_ci,
-            "det_delay_p95_mean": float(np.mean(dd_p95s)),
-            "det_delay_max_overall": int(np.max(dd_maxs)),
+            "n_episodes": n_total,
+            "n_detected": n_det,
+            "n_undetected_return": n_ret,
+            "n_censored": n_cens,
+            "detected_pct": 100.0 * n_det / max(n_total, 1),
+            "held_unsafe_at_onset_count": n_held_unsafe,
+            "cond_delay_mean": cond_mean,
+            "cond_delay_p95": cond_p95,
+            "cond_delay_max": cond_max,
             "max_sel_gap_overall": int(np.max(sel_gaps)),
             "max_phys_age_mean": float(np.mean(phys_ages)),
-            "thm2_bound_H": H_bound,
+            "thm1_bound_H": H_bound,
         }
         delay_results.append(row)
-        print(f"  {label:24s} Loss={l_m:.5f} | DetDelay={d_m:.2f} (p95={row['det_delay_p95_mean']:.2f}, max={row['det_delay_max_overall']}) | SelGap={row['max_sel_gap_overall']} <= {H_bound} | PhysAge={row['max_phys_age_mean']:.1f}")
+        print(
+            f"  {label:24s} Loss={l_m:.5f} | Ep={n_total} (Det={n_det}, Ret={n_ret}, Cens={n_cens}) "
+            f"| CondDelay={cond_mean:.2f} (p95={cond_p95:.2f}) | SelGap={row['max_sel_gap_overall']} <= {H_bound} | Age={row['max_phys_age_mean']:.1f}"
+        )
 
-    # Adversarial Theorem 2 validation across w_debt and (N, B)
+    # Adversarial Theorem 1 validation across w_debt and (N, B)
     adv_w = []
     for w in [0.25, 0.5, 1.0, 2.0]:
         obs_c0, h_c0 = run_adversarial_gap_check(30, 4, w, 0.0)
@@ -355,10 +416,16 @@ def run_suite_b() -> Dict:
 
     out_b = {
         "seeds": seeds,
+        "trace_seed_offset": 500,
+        "training_seed": 202610,
         "multi_excursion_delay": delay_results,
         "adversarial_vs_w": adv_w,
         "adversarial_vs_nb": adv_nb,
     }
+    with open(os.path.join(RESULTS_DIR, "suite_b_events.csv"), "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(event_rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(event_rows)
     with open(os.path.join(RESULTS_DIR, "suite_b_summary.json"), "w") as f:
         json.dump(out_b, f, indent=2)
     return out_b
@@ -443,6 +510,10 @@ def run_suite_c() -> Dict:
         profile_components=True, warmup_slots=200
     )
     st = m_prof.slot_times_ms
+    timed_slot_rows = [
+        {"benchmark": "profile_N30", "N": 30, "B": 4, "slot_idx": int(idx), "slot_ms": float(val)}
+        for idx, val in enumerate(st)
+    ]
     prof_summary = {
         "N": 30,
         "B_pr": 4,
@@ -478,6 +549,14 @@ def run_suite_c() -> Dict:
             profile_components=True, warmup_slots=100
         )
         st_s = m_s.slot_times_ms
+        for idx, val in enumerate(st_s):
+            timed_slot_rows.append({
+                "benchmark": f"scale_N{N_val}",
+                "N": N_val,
+                "B": B_val,
+                "slot_idx": int(idx),
+                "slot_ms": float(val),
+            })
 
         # Separate peak-memory measurement pass
         tracemalloc.start()
@@ -551,13 +630,38 @@ def run_suite_c() -> Dict:
         "scalability": scale_results,
         "energy_sensitivity": energy_sens,
     }
+    with open(os.path.join(RESULTS_DIR, "suite_c_timed_slots.csv"), "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=["benchmark", "N", "B", "slot_idx", "slot_ms"])
+        writer.writeheader()
+        writer.writerows(timed_slot_rows)
     with open(os.path.join(RESULTS_DIR, "suite_c_summary.json"), "w") as f:
         json.dump(out_c, f, indent=2)
     return out_c
+
+
+def write_checksum_manifest() -> str:
+    """Write deterministic SHA-256 manifest for all result artifacts in RESULTS_DIR."""
+    manifest_path = os.path.join(RESULTS_DIR, "SHA256SUMS.txt")
+    files = sorted(
+        fn for fn in os.listdir(RESULTS_DIR)
+        if fn != "SHA256SUMS.txt" and os.path.isfile(os.path.join(RESULTS_DIR, fn))
+    )
+    lines = []
+    for fn in files:
+        fpath = os.path.join(RESULTS_DIR, fn)
+        h = hashlib.sha256()
+        with open(fpath, "rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+        lines.append(f"{h.hexdigest()}  {fn}\n")
+    with open(manifest_path, "w") as f:
+        f.writelines(lines)
+    return manifest_path
 
 
 if __name__ == "__main__":
     run_suite_a()
     run_suite_b()
     run_suite_c()
-    print("=== All suites finished successfully! ===")
+    manifest = write_checksum_manifest()
+    print(f"=== All suites finished successfully! Checksums: {manifest} ===")

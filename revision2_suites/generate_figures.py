@@ -52,7 +52,7 @@ def make_fig_robustness_delay():
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.16, 3.05), dpi=300)
     plt.subplots_adjust(wspace=0.34, top=0.73, bottom=0.18, left=0.08, right=0.92)
 
-    # --- Panel (a): Suite A relative loss ratio vs CAW-VoU ---
+    # --- Panel (a): Suite A mean loss (log scale) ---
     sc_keys = ["A1_Nonlinear", "A2_Nonstationary", "A3_ParamMismatch", "A4_StateDepChannel"]
     sc_labels = ["Nonlinear\nRunaway", "Nonstat.\nDrift", "Param.\nMismatch", "State-Dep.\nChannel"]
     pols = ["CAW-VoU", "CAW-VoU-nodebt", "MaxWeight-VoU", "MaxAoI", "AoII-belief"]
@@ -62,27 +62,25 @@ def make_fig_robustness_delay():
     x = np.arange(len(sc_keys))
     width = 0.155
     for idx, (pol, plab, col) in enumerate(zip(pols, pol_labels, colors)):
-        ratios = []
+        vals = []
         errs = []
         for sk in sc_keys:
-            base = sa["scenarios"][sk]["CAW-VoU"]["loss_mean"]
             val = sa["scenarios"][sk][pol]["loss_mean"]
             ci = sa["scenarios"][sk][pol]["loss_t_ci95"]
-            ratios.append(val / base)
-            errs.append(ci / base)
+            vals.append(val)
+            errs.append(ci)
         offset = (idx - 2.0) * width
         ax1.bar(
-            x + offset, ratios, width=width * 0.92, label=plab, color=col,
+            x + offset, vals, width=width * 0.92, label=plab, color=col,
             yerr=errs, capsize=1.8, error_kw={"elinewidth": 0.7, "ecolor": "#333333"},
             edgecolor="white", linewidth=0.4, zorder=3
         )
 
-    ax1.axhline(1.0, color=C_BLUE, linestyle="--", linewidth=0.8, alpha=0.6, zorder=2)
     ax1.set_yscale("log")
-    ax1.set_ylim(0.7, 15.0)
+    ax1.set_ylim(1e-3, 0.7)
     ax1.set_xticks(x)
     ax1.set_xticklabels(sc_labels)
-    ax1.set_ylabel("Loss Ratio vs. CAW-VoU (log, $\\downarrow$)")
+    ax1.set_ylabel("Mean loss (log scale)")
     ax1.set_title("(a) Model-Mismatch & Non-Ideal Stress Tests", pad=34)
     ax1.grid(axis="y", zorder=0)
     ax1.legend(
@@ -90,52 +88,45 @@ def make_fig_robustness_delay():
         frameon=False, columnspacing=0.8, handletextpad=0.4
     )
 
-    # --- Panel (b): Suite B debt weight vs detection delay & max physical age ---
+    # --- Panel (b): Suite B physical-episode detection outcomes (1330 episodes) ---
     rows = [r for r in sb["multi_excursion_delay"] if r["c_grace"] == 2.0]
     ws = [r["w_debt_pay"] for r in rows]
     x2 = np.arange(len(ws))
-    dd_mean = [r["det_delay_mean"] for r in rows]
-    dd_ci = [r["det_delay_ci95"] for r in rows]
-    dd_p95 = [r["det_delay_p95_mean"] for r in rows]
-    phys_age = [r["max_phys_age_mean"] for r in rows]
-    sel_gap = [r["max_sel_gap_overall"] for r in rows]
+    dd_mean = [r["cond_delay_mean"] for r in rows]
+    dd_p95 = [r["cond_delay_p95"] for r in rows]
+    det_pct = [r["detected_pct"] for r in rows]
 
-    l1 = ax2.errorbar(
-        x2, dd_mean, yerr=dd_ci, fmt="-o", color=C_BLUE, markersize=4.5,
-        capsize=2.5, linewidth=1.4, label="Mean det. delay (slots)"
+    l1 = ax2.plot(
+        x2, dd_mean, "-o", color=C_BLUE, markersize=4.5,
+        linewidth=1.5, label="Conditional mean"
     )
     l2 = ax2.plot(
-        x2, dd_p95, "--s", color=C_ORANGE, markersize=4.0,
-        linewidth=1.2, label="P95 det. delay (slots)"
+        x2, dd_p95, "--s", color=C_ORANGE, markersize=4.2,
+        linewidth=1.3, label="Conditional p95"
     )
     ax2.set_xticks(x2)
     ax2.set_xticklabels([f"{w:g}" for w in ws])
-    ax2.set_xlabel("Payload Debt Weight $w_{\\mathrm{debt}}^{\\mathrm{pay}}$ ($c{=}2$)")
-    ax2.set_ylabel("Excursion Detection Delay (slots, $\\downarrow$)", color=C_BLUE)
-    ax2.tick_params(axis="y", labelcolor=C_BLUE)
-    ax2.set_ylim(0.0, 9.5)
+    ax2.set_xlabel("Payload debt weight ($c = 2$)")
+    ax2.set_ylabel("Delay among detected episodes (slots)")
+    ax2.set_ylim(0.0, 8.8)
     ax2.grid(axis="y", zorder=0)
-    ax2.set_title("(b) Safety Delay vs. Starvation Trade-Off", pad=34)
+    ax2.set_title("(b) Physical-episode Detection Outcomes", pad=34)
 
     ax2r = ax2.twinx()
     l3 = ax2r.plot(
-        x2, phys_age, "-^", color=C_RED, markersize=4.8,
-        linewidth=1.3, label="Mean max phys. age"
+        x2, det_pct, ":^", color=C_GREEN, markersize=4.8,
+        linewidth=1.4, label="Detected (%)"
     )
-    l4 = ax2r.plot(
-        x2, sel_gap, ":d", color=C_GREEN, markersize=4.2,
-        linewidth=1.2, label="Max sel. gap (Thm. 2)"
-    )
-    ax2r.set_ylabel("Age / Selection Gap (slots, $\\downarrow$)", color=C_RED)
-    ax2r.tick_params(axis="y", labelcolor=C_RED)
-    ax2r.set_ylim(0, 270)
+    ax2r.set_ylabel("Episodes detected (%)", color=C_GREEN)
+    ax2r.tick_params(axis="y", labelcolor=C_GREEN)
+    ax2r.set_ylim(0.0, 105.0)
 
     # Combined external legend above panel (b)
-    lines = [l1, l2[0], l3[0], l4[0]]
+    lines = l1 + l2 + l3
     labels = [l.get_label() for l in lines]
     ax2.legend(
-        lines, labels, loc="lower center", bbox_to_anchor=(0.54, 1.01),
-        ncol=2, frameon=False, columnspacing=0.8, handletextpad=0.4
+        lines, labels, loc="lower center", bbox_to_anchor=(0.5, 1.01),
+        ncol=2, frameon=False, columnspacing=0.9, handletextpad=0.4
     )
 
     out_path = os.path.join(FIG_DIR, "fig_robustness_delay.pdf")
@@ -162,14 +153,14 @@ def make_fig_scalability_energy():
     ax1.set_xlabel("Number of Sensors $N$ (proportional $B$)")
     ax1.set_ylabel("Per-Slot Latency (ms, $\\downarrow$)", color=C_BLUE)
     ax1.tick_params(axis="y", labelcolor=C_BLUE)
-    ax1.set_ylim(0, 0.90)
+    ax1.set_ylim(0, max(1.35, max(p99_ms) * 1.15))
     ax1.set_xlim(0, 1050)
     ax1.grid(True, zorder=0)
     ax1.set_title("(a) Runtime & Dynamic Memory Scaling", pad=34)
 
     ax1r = ax1.twinx()
-    l3 = ax1r.plot(Ns, mem_mb, ":^", color=C_GREEN, markersize=4.5, linewidth=1.3, label="Peak traced mem. (MB)")
-    ax1r.set_ylabel("Peak Traced Memory (MB)", color=C_GREEN)
+    l3 = ax1r.plot(Ns, mem_mb, ":^", color=C_GREEN, markersize=4.5, linewidth=1.3, label="Peak traced mem. (MiB)")
+    ax1r.set_ylabel("Peak traced memory (MiB)", color=C_GREEN)
     ax1r.tick_params(axis="y", labelcolor=C_GREEN)
     ax1r.set_ylim(0, 3.6)
 
@@ -243,15 +234,15 @@ def make_fig_thm2_validation():
     aw = sb["adversarial_vs_w"]
     ws = [r["w_debt"] for r in aw]
     x = np.arange(len(ws))
-    ax1.plot(x, [r["H_c2"] for r in aw], "--^", color="#222222", markersize=5.0, linewidth=1.3, label="Thm. 2 bound ($c{=}2$)")
-    ax1.plot(x, [r["obs_c2"] for r in aw], "-s", color=C_BLUE, markersize=5.0, linewidth=1.5, label="Observed ($c{=}2$)")
-    ax1.plot(x, [r["H_c0"] for r in aw], ":d", color=C_GRAY, markersize=4.5, linewidth=1.1, label="Thm. 2 bound ($c{=}0$)")
-    ax1.plot(x, [r["obs_c0"] for r in aw], "-o", color=C_GREEN, markersize=4.5, linewidth=1.4, label="Observed ($c{=}0$)")
+    ax1.plot(x, [r["H_c2"] for r in aw], "--^", color="#222222", markersize=5.0, linewidth=1.3, label="Bound ($c = 2$)")
+    ax1.plot(x, [r["obs_c2"] for r in aw], "-s", color=C_BLUE, markersize=5.0, linewidth=1.5, label="Observed ($c = 2$)")
+    ax1.plot(x, [r["H_c0"] for r in aw], ":d", color=C_GRAY, markersize=4.5, linewidth=1.1, label="Bound ($c = 0$)")
+    ax1.plot(x, [r["obs_c0"] for r in aw], "-o", color=C_GREEN, markersize=4.5, linewidth=1.4, label="Observed ($c = 0$)")
 
     ax1.set_xticks(x)
     ax1.set_xticklabels([f"{w:g}" for w in ws])
-    ax1.set_xlabel("Payload Debt Weight $w_{\\mathrm{debt}}^{\\mathrm{pay}}$ ($N{=}30, B{=}4$)")
-    ax1.set_ylabel("Worst Selection Gap (slots)")
+    ax1.set_xlabel("Payload Debt Weight $w_{\\mathrm{debt}}^{\\mathrm{pay}}$ ($N = 30, B = 4$)")
+    ax1.set_ylabel("Largest observed gap (slots)")
     ax1.set_ylim(0, 260)
     ax1.grid(True, zorder=0)
     ax1.set_title("(a) Adversarial Gap vs. Debt Weight", pad=34)
@@ -265,9 +256,9 @@ def make_fig_thm2_validation():
     nb_labels = [f"({r['N']},{r['B']})" for r in anb]
     x2 = np.arange(len(anb))
     w = 0.24
-    b1 = ax2.bar(x2 - w, [r["obs_c0"] for r in anb], width=w * 0.92, color=C_GREEN, label="Obs. ($c{=}0$)", zorder=3)
-    b2 = ax2.bar(x2, [r["obs_c2"] for r in anb], width=w * 0.92, color=C_BLUE, label="Obs. ($c{=}2$)", zorder=3)
-    b3 = ax2.bar(x2 + w, [r["H_c2"] for r in anb], width=w * 0.92, color="#888888", label="Thm. 2 bound ($c{=}2$)", zorder=3)
+    b1 = ax2.bar(x2 - w, [r["obs_c0"] for r in anb], width=w * 0.92, color=C_GREEN, label="Obs. ($c = 0$)", zorder=3)
+    b2 = ax2.bar(x2, [r["obs_c2"] for r in anb], width=w * 0.92, color=C_BLUE, label="Obs. ($c = 2$)", zorder=3)
+    b3 = ax2.bar(x2 + w, [r["H_c2"] for r in anb], width=w * 0.92, color="#888888", label="Bound ($c = 2$)", zorder=3)
 
     for bars in (b2, b3):
         for bar in bars:
@@ -279,8 +270,8 @@ def make_fig_thm2_validation():
 
     ax2.set_xticks(x2)
     ax2.set_xticklabels(nb_labels)
-    ax2.set_xlabel("Network Configuration $(N, B)$ ($w_{\\mathrm{debt}}{=}1.0$)")
-    ax2.set_ylabel("Worst Selection Gap (slots)")
+    ax2.set_xlabel("Network Configuration $(N, B)$ ($w_{\\mathrm{debt}} = 1.0$)")
+    ax2.set_ylabel("Largest observed gap (slots)")
     ax2.set_ylim(0, 145)
     ax2.grid(axis="y", zorder=0)
     ax2.set_title("(b) Adversarial Gap vs. $(N, B)$ Scaling", pad=24)

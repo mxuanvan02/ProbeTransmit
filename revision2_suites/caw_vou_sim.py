@@ -2,7 +2,7 @@
 Reproducible CAW-VoU Simulator and Baselines
 ============================================
 Implements Algorithm 1 (Unified CAW-VoU) and causal baselines matching
-"Threshold-Aware Probe-Then-Transmit Scheduling for Safety-Critical IoT Monitoring".
+"Threshold-Aware Probe-Then-Transmit Scheduling for Threshold-Critical IoT Monitoring".
 
 All experiments use explicit deterministic NumPy Generator seeds and export
 machine-readable CSV/JSON logs for full reproducibility.
@@ -54,6 +54,29 @@ def bootstrap_ci_95(samples: np.ndarray, n_boot: int = 2000, seed: int = 42) -> 
     arr = np.asarray(samples, dtype=np.float64)
     rng = np.random.default_rng(seed)
     idx = rng.integers(0, len(arr), size=(n_boot, len(arr)))
+    means = np.mean(arr[idx], axis=1)
+    lo, hi = np.percentile(means, [2.5, 97.5])
+    return float(np.mean(arr)), float(lo), float(hi)
+
+
+def circular_moving_block_bootstrap_ci_95(
+    samples: np.ndarray,
+    block_len: int,
+    n_boot: int = 4000,
+    seed: int = 42,
+) -> Tuple[float, float, float]:
+    """Return (mean, lo, hi) 95% percentile circular moving-block bootstrap CI."""
+    arr = np.asarray(samples, dtype=np.float64)
+    n = len(arr)
+    if n == 0:
+        return 0.0, 0.0, 0.0
+    bl = max(1, min(int(block_len), n))
+    rng = np.random.default_rng(seed)
+    n_blocks = int(math.ceil(n / bl))
+    starts = rng.integers(0, n, size=(n_boot, n_blocks))
+    offsets = np.arange(bl, dtype=np.int64)[None, None, :]
+    idx = (starts[:, :, None] + offsets) % n
+    idx = idx.reshape(n_boot, -1)[:, :n]
     means = np.mean(arr[idx], axis=1)
     lo, hi = np.percentile(means, [2.5, 97.5])
     return float(np.mean(arr)), float(lo), float(hi)
@@ -302,6 +325,65 @@ def top_b_with_age_tiebreak(scores: np.ndarray, ages: np.ndarray, B: int) -> np.
 # Core simulation runner for CAW-VoU and causal baselines
 # ---------------------------------------------------------------------------
 
+def evaluate_physical_episodes(
+    X_true: np.ndarray,
+    delivered_mat: np.ndarray,
+    held_unsafe_pre: np.ndarray,
+    S_min: float,
+    S_max: float,
+    warmup_slots: int = 0,
+) -> List[Dict[str, object]]:
+    """
+    Evaluate maximal physical out-of-band episodes with observed onset.
+
+    An episode starts at slot t >= max(1, warmup_slots) when sensor i is inside
+    [S_min, S_max] at t - 1 and outside at t (episodes already underway at
+    t = warmup_slots are excluded as left-censored). Detection occurs at the
+    first successful exact payload delivery during [onset, end]; delivery on the
+    onset slot yields delay 0. Undetected episodes that return inside the safe
+    band before T - 1 are labeled 'undetected_return'; undetected episodes still
+    open at t = T - 1 are labeled 'censored'. Episodes beginning when the held
+    record is already unsafe remain in the fixed physical denominator and are
+    flagged via 'held_unsafe_at_onset'.
+    """
+    T, N = X_true.shape
+    unsafe = (X_true < S_min) | (X_true > S_max)
+    events: List[Dict[str, object]] = []
+    start_t = max(0, int(warmup_slots))
+    for i in range(N):
+        t = start_t
+        while t < T:
+            if not unsafe[t, i]:
+                t += 1
+                continue
+            onset = t
+            while t < T and unsafe[t, i]:
+                t += 1
+            end = t - 1
+            # Exclude left-censored episodes already underway at evaluation start
+            if onset == start_t:
+                continue
+            del_rel = np.where(delivered_mat[onset : end + 1, i])[0]
+            if len(del_rel) > 0:
+                outcome = "detected"
+                delay: Optional[int] = int(del_rel[0])
+            elif end == T - 1:
+                outcome = "censored"
+                delay = None
+            else:
+                outcome = "undetected_return"
+                delay = None
+            events.append({
+                "sensor": int(i),
+                "onset_slot": int(onset),
+                "end_slot": int(end),
+                "outcome": outcome,
+                "delay": delay,
+                "held_unsafe_at_onset": bool(held_unsafe_pre[onset, i]),
+            })
+    return events
+
+
 @dataclass
 class RunMetrics:
     mean_loss: float
@@ -317,6 +399,7 @@ class RunMetrics:
     n_excursions: int
     slot_times_ms: Optional[np.ndarray] = None
     component_times_ms: Optional[Dict[str, float]] = None
+    physical_episodes: Optional[List[Dict[str, object]]] = None
 
 
 def simulate_window(
@@ -328,6 +411,7 @@ def simulate_window(
     state_dep_drop: float = 0.0,
     profile_components: bool = False,
     warmup_slots: int = 0,
+    record_episodes: bool = False,
 ) -> RunMetrics:
     """
     Simulate one T-slot window of shape (T, N) under the specified policy.
@@ -402,6 +486,8 @@ def simulate_window(
     in_undetected_exc = np.zeros(N, dtype=bool)
     exc_start = np.zeros(N, dtype=np.int64)
     det_delays: List[int] = []
+    delivered_mat = np.zeros((T, N), dtype=bool) if record_episodes else None
+    held_unsafe_pre = np.zeros((T, N), dtype=bool) if record_episodes else None
 
     slot_times = np.empty(T, dtype=np.float64) if profile_components else None
     comp_acc = {
@@ -419,6 +505,8 @@ def simulate_window(
 
     for t in range(T):
         t_slot_0 = time.perf_counter()
+        if record_episodes:
+            held_unsafe_pre[t] = (X_rep < S_min) | (X_rep > S_max)
 
         # 1. Channel prior update
         t0 = time.perf_counter() if profile_components else 0.0
@@ -581,6 +669,8 @@ def simulate_window(
             p_hat_B = p_bar_B.copy()
 
         # Update held state, persistent belief, and ages
+        if record_episodes:
+            delivered_mat[t] = delivered
         if np.any(delivered):
             X_rep[delivered] = X_true[t, delivered]
             mu_plus[delivered] = X_true[t, delivered]
@@ -650,6 +740,12 @@ def simulate_window(
     if profile_components:
         comp_means = {k: v / eval_slots for k, v in comp_acc.items()}
 
+    phys_episodes = None
+    if record_episodes:
+        phys_episodes = evaluate_physical_episodes(
+            X_true, delivered_mat, held_unsafe_pre, S_min, S_max, warmup_slots=warmup_slots
+        )
+
     return RunMetrics(
         mean_loss=total_loss / eval_slots,
         rmse=math.sqrt(total_sq_err / eval_slots),
@@ -664,4 +760,5 @@ def simulate_window(
         n_excursions=len(det_delays),
         slot_times_ms=slot_times[warmup_slots:] if profile_components else None,
         component_times_ms=comp_means,
+        physical_episodes=phys_episodes,
     )
