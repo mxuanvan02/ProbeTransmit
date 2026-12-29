@@ -11,8 +11,7 @@ machine-readable CSV/JSON logs for full reproducibility.
 from __future__ import annotations
 import math
 import time
-import tracemalloc
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 import numpy as np
 
@@ -361,7 +360,7 @@ def evaluate_physical_episodes(
                 t += 1
             end = t - 1
             # Exclude left-censored episodes already underway at evaluation start
-            if onset == start_t:
+            if onset == start_t and (start_t == 0 or unsafe[start_t - 1, i]):
                 continue
             del_rel = np.where(delivered_mat[onset : end + 1, i])[0]
             if len(del_rel) > 0:

@@ -30,11 +30,11 @@ from probe_transmit.simulator import run_window  # noqa: E402
 
 
 def sim_adversarial_accumulating(N: int, B: int, w_debt: float, delta_v: float, grace_c: float, T: int = 800) -> tuple[int, int]:
-    """Adversarial urgency: node 0 has V_min=0 (worst-case negative residual -w_res),
-    competitors have V_max=delta_v. Returns (max_observed_gap, theorem_bound)."""
+    """Adversarial urgency: node N-1 has V_min=0, competitors have V_max=delta_v.
+    Returns (max_observed_gap, theorem1_bound) using strict-overtaking K = floor(delta_v / w_eff) + 1."""
     tau0 = int(math.floor(grace_c * (N / B)))
     w_eff = w_debt * (B / N)
-    bound = tau0 + (N - 1) // B + math.ceil(delta_v / w_eff)
+    bound = tau0 + (N - 1) // B + int(math.floor(delta_v / w_eff)) + 1
     last_served = np.zeros(N, dtype=int)
     max_gap = 0
     for t in range(1, T + 1):
@@ -42,10 +42,10 @@ def sim_adversarial_accumulating(N: int, B: int, w_debt: float, delta_v: float, 
         max_gap = max(max_gap, int(gaps.max()))
         debt = np.maximum(gaps - tau0, 0).astype(float) * (B / N)
         u = np.full(N, delta_v, dtype=float)
-        u[0] = 0.0
+        u[N - 1] = 0.0
         score = u + w_debt * debt
-        # Tie-break deterministically toward larger service gap
-        order = sorted(range(N), key=lambda i: (score[i], gaps[i]), reverse=True)
+        # Tie-break deterministically toward larger service gap, then lower index
+        order = sorted(range(N), key=lambda i: (score[i], gaps[i], -i), reverse=True)
         chosen = order[:B]
         last_served[chosen] = t
     return max_gap, bound

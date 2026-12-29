@@ -282,11 +282,15 @@ def gen_multi_excursion_trace(T: int, N: int, rng: np.random.Generator, burst_si
 
 
 def run_adversarial_gap_check(N: int, B: int, w_debt: float, c_grace: float,
-                              delta_V: float = 7.0, T_adv: int = 1200) -> Tuple[int, int]:
+                              delta_V: float, T_adv: int = 1200) -> Tuple[int, int]:
     """
-    Worst-case adversarial trajectory: sensor 0 has urgency 0, all other N-1
-    sensors have urgency delta_V. Returns (observed_max_sel_gap, thm2_bound_H).
+    Fixed adversarial trajectory: worst-tie-break sensor (N - 1) has urgency 0,
+    all other N - 1 sensors have urgency delta_V. Returns (observed_max_sel_gap, thm1_bound_H).
     """
+    if not (1 <= B <= N):
+        raise ValueError(f"Budget B={B} must satisfy 1 <= B <= N={N}")
+    if w_debt <= 0.0:
+        raise ValueError(f"w_debt={w_debt} must be strictly positive for Theorem 1")
     tau0 = int(math.floor(c_grace * N / B))
     w_eff = w_debt * B / N
     K = int(math.floor(delta_V / w_eff)) + 1
@@ -294,16 +298,16 @@ def run_adversarial_gap_check(N: int, B: int, w_debt: float, c_grace: float,
 
     a_sel = np.zeros(N, dtype=np.int64)
     u = np.full(N, delta_V, dtype=np.float64)
-    u[0] = 0.0
-    max_gap_0 = 0
+    u[N - 1] = 0.0
+    max_gap = 0
     for _ in range(T_adv):
         a_sel += 1
-        max_gap_0 = max(max_gap_0, int(a_sel[0]))
+        max_gap = max(max_gap, int(np.max(a_sel)))
         D = np.maximum(a_sel - tau0, 0) * (B / N)
         scores = u + w_debt * D
         sel = top_b_with_age_tiebreak(scores, a_sel, B)
         a_sel[sel] = 0
-    return max_gap_0, H
+    return max_gap, H
 
 
 def run_suite_b() -> Dict:
@@ -367,10 +371,11 @@ def run_suite_b() -> Dict:
         cond_max = int(np.max(det_delays)) if n_det > 0 else 0
 
         l_m, l_ci = t_ci_95(np.asarray(losses))
-        # Theorem 1 conservative selection-gap bound
+        # Theorem 1 conservative selection-gap bound (Delta V = G_max + lambda_safety via Lemma 1)
+        delta_v = cfg.G_max + cfg.lambda_safety
         if w_pay > 0:
             w_eff = w_pay * cfg.B_pay / cfg.N
-            H_bound = int(math.floor(c_gr * cfg.N / cfg.B_pay)) + int(math.floor(7.0 / w_eff)) + 1 + (cfg.N - 1) // cfg.B_pay
+            H_bound = int(math.floor(c_gr * cfg.N / cfg.B_pay)) + int(math.floor(delta_v / w_eff)) + 1 + (cfg.N - 1) // cfg.B_pay
         else:
             H_bound = None
         row = {
@@ -400,17 +405,18 @@ def run_suite_b() -> Dict:
         )
 
     # Adversarial Theorem 1 validation across w_debt and (N, B)
+    delta_v_base = base_cfg.G_max + base_cfg.lambda_safety
     adv_w = []
     for w in [0.25, 0.5, 1.0, 2.0]:
-        obs_c0, h_c0 = run_adversarial_gap_check(30, 4, w, 0.0)
-        obs_c2, h_c2 = run_adversarial_gap_check(30, 4, w, 2.0)
+        obs_c0, h_c0 = run_adversarial_gap_check(base_cfg.N, base_cfg.B_pay, w, 0.0, delta_V=delta_v_base)
+        obs_c2, h_c2 = run_adversarial_gap_check(base_cfg.N, base_cfg.B_pay, w, 2.0, delta_V=delta_v_base)
         adv_w.append({"w_debt": w, "obs_c0": obs_c0, "H_c0": h_c0, "obs_c2": obs_c2, "H_c2": h_c2})
         print(f"  Adv w={w:4.2f}: c=0 obs={obs_c0}<=H={h_c0}, c=2 obs={obs_c2}<=H={h_c2}")
 
     adv_nb = []
     for N_v, B_v in [(10, 2), (20, 4), (30, 4), (50, 4), (100, 13)]:
-        obs_c0, h_c0 = run_adversarial_gap_check(N_v, B_v, 1.0, 0.0)
-        obs_c2, h_c2 = run_adversarial_gap_check(N_v, B_v, 1.0, 2.0)
+        obs_c0, h_c0 = run_adversarial_gap_check(N_v, B_v, 1.0, 0.0, delta_V=delta_v_base)
+        obs_c2, h_c2 = run_adversarial_gap_check(N_v, B_v, 1.0, 2.0, delta_V=delta_v_base)
         adv_nb.append({"N": N_v, "B": B_v, "obs_c0": obs_c0, "H_c0": h_c0, "obs_c2": obs_c2, "H_c2": h_c2})
         print(f"  Adv (N,B)=({N_v},{B_v}): c=0 obs={obs_c0}<=H={h_c0}, c=2 obs={obs_c2}<=H={h_c2}")
 

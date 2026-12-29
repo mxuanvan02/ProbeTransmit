@@ -9,12 +9,14 @@ SAFE_MAX = 32.0
 RANGE = SAFE_MAX - SAFE_MIN
 
 
-def loss_terms(xt: np.ndarray, xh: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def loss_terms(
+    xt: np.ndarray, xh: np.ndarray, lambda_safety: float = 6.0
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     err = (xt - xh) / RANGE
     track = err ** 2
     missed = ((xt < SAFE_MIN) | (xt > SAFE_MAX)) & ((xh >= SAFE_MIN) & (xh <= SAFE_MAX))
-    safety = 6.0 * missed.astype(float)
-    return track + safety, missed.astype(float), track
+    safety_pen = float(lambda_safety) * missed.astype(float)
+    return track + safety_pen, missed.astype(float), track
 
 
 def jain(counts: np.ndarray) -> float:

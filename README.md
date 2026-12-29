@@ -15,7 +15,7 @@ Reference code, processed benchmark tables, and reproducibility scripts for the 
 2. **Bounded Multi-Horizon ECDF Exit Risk:** Scores tracking gap ($\mathrm{TrackGap}_i \le G_{\max} = 1.0$) plus stale-while-safe threshold-exit probability ($\lambda_{\mathrm{safety}} = 6.0$) via $O(\log m)$ binary search on pooled pre-sorted multi-horizon training residuals ($h = 4$), bounding urgency within $[0, 7.0]$ ($\Delta V = 7.0$).
 3. **Shadow-Price VoI Probing:** Ranks Stage-1 probes by expected Stage-2 admission improvement around the prior shadow price $\theta(t)$ using $Q = 7$ historical ECDF quantiles.
 4. **Gilbert–Elliott Bayesian Channel Filtering:** Tracks per-link bursty Markov channel states conditioned strictly on Stage-2 delivery outcomes $o_i(t)$ with anti-blacklisting floor $p_{\min} = 0.25$.
-5. **Grace-Period Accumulating Debt:** Applies zero debt during a quiet grace interval ($c = 2.0$, $w_{\mathrm{debt}}^{\mathrm{pr}} = 0.05$, $w_{\mathrm{debt}}^{\mathrm{pay}} = 1.0$) before ramping linearly to guarantee closed-form worst-case selection-gap deadlines (**Theorem 1**; non-starvation extension in **Theorem S1**).
+5. **Grace-Period Accumulating Debt:** Applies zero debt during a quiet grace interval ($c = 2.0$, $w_{\mathrm{debt}}^{\mathrm{pr}} = 0.05$, $w_{\mathrm{debt}}^{\mathrm{pay}} = 1.0$) before ramping linearly to guarantee closed-form worst-case selection-gap deadlines (**Theorem 1**).
 
 ## Repository Structure
 
@@ -95,8 +95,8 @@ This repository also preserves the real-trace benchmark scripts and 20 processed
 | `scripts/exp4_volatile_regime.py` | `exp4_volatile_summary.csv` | Volatility $\varepsilon$-crossover under Gaussian & Student-$t_3$ |
 | `scripts/exp5_energy_wakeup.py` | `exp5_energy_pareto.csv` | IEEE 802.15.4 / CC2420 WuR energy–safety Pareto frontier |
 | `scripts/exp6_r35_probe_loss_and_keti_ablation.py` | `exp6_keti_ablation.csv`, `exp6_probe_loss_sweep.csv`, `exp6_student_t_heavy_tail.csv` | KETI ablation, Student-$t$ check, Stage-1 probe erasure sweeps |
-| `scripts/theory_debt_validation.py` | `theory_debt_theorem2.csv`, `theory_debt_prop3.csv`, `theory_debt_intel.csv` | Selection-gap deadline checks (Theorem 1 / Theorem S1) |
-| `scripts/theory_two_stage_bridge.py` | `theory_two_stage_bridge.csv` | Archived exploratory WCMDP–LP surrogate script (removed from Revise-2 main claims) |
+| `scripts/theory_debt_validation.py` | `theory_debt_theorem2.csv`, `theory_debt_prop3.csv`, `theory_debt_intel.csv` | Selection-gap deadline checks (Theorem 1) |
+| `scripts/theory_two_stage_bridge.py` | `theory_two_stage_bridge.csv` | Separate finite-state comparison surrogate LP upper bound (Supplement Section I / Theorem S1; FTVA attainability withdrawn in Revise 2) |
 | `scripts/compute_effective_rank.py` | Console effective-rank table | Singular-value effective rank across datasets |
 | `scripts/verify_vou_lemma.py` | Console analytical check | Analytical verification of VoU properties |
 | `scripts/plot_all_figures.py` | `figures/*.pdf` | Legacy benchmark figure regeneration |
@@ -104,7 +104,7 @@ This repository also preserves the real-trace benchmark scripts and 20 processed
 ## Reproducibility & Environment Notes
 
 - **Verified environments:** Canonical numerical CSVs in `docs/` were validated on single-threaded (`OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1`) x86_64 Linux (`Python 3.11.14`, `NumPy 2.4.6`, `SciPy 1.17.1`, `Pandas 3.1.1`) and Apple Silicon macOS (`Python 3.12.12`, `NumPy 2.3.5`, `SciPy 1.16.3`). All 20 summary CSVs match across architectures to machine precision (`<= 3.55e-15`) for every deterministic policy; for `CAW-VoU`, `np.lexsort` tie-breaking yields exact `0.0` cross-platform variance. Minor platform differences (`x86_64` vs. `ARM64` `np.argsort` on equal-score ties) affect only un-broken ties in baseline comparators during zero/low-erasure probe sweeps (`exp6_probe_loss_sweep.csv`).
-- **Wall-clock timings:** `docs/exp1_singlethread_runtime.csv` reports the Apple Silicon single-threaded timings cited in Tables III and VI (`0.56 ms/slot` vs. `35.19 ms/slot`); re-running `exp1_unified_sota.py` refreshes wall-clock timings for the host CPU.
+- **Wall-clock timings:** `docs/exp1_singlethread_runtime.csv` reports the legacy Apple Silicon single-threaded timings cited in Revise-2 Section IV-F and Supplement Tables I–II (`0.56 ms/slot` vs. `34.49 ms/slot` for persistent-filter Whittle); re-running `exp1_unified_sota.py` refreshes wall-clock timings for the host CPU. Similarly, `revision2_suites/results/suite_c_summary.json` records host-dependent timings for the machine that executed `run_experiments.py` (whereas Revise-2 Section IV-F / Supplement Tables VIII–IX report the submission host's macOS arm64 / Python 3.12.10 / NumPy 2.4.3 run).
 - **CSV identifiers & raw logs:** In `exp1_intel_sota_summary.csv` and `exp1_cross_dataset_summary.csv`, `DT+AoI` and `DT+AoI+debt` correspond to `Drift-AoI` and `Drift-AoI+debt` in the manuscript tables. Full per-window logs (`docs/*_raw.csv`) are excluded from version control and are regenerated locally when executing `exp1`–`exp4`.
 
 ## Datasets & Provenance

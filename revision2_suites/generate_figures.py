@@ -173,7 +173,6 @@ def make_fig_scalability_energy():
 
     # --- Panel (b): CC2420 WuR Energy Savings Sensitivity ---
     # Sweep P_wur from 0.5 to 12 uW for false wake = 0%, 5%, 15%
-    from caw_vou_sim import SimConfig
     import sys
     sys.path.insert(0, BASE_DIR)
     from run_experiments import radio_energy_model
@@ -191,19 +190,23 @@ def make_fig_scalability_energy():
         ax2.plot(p_wurs, savs, linestyle=ls, color=col, linewidth=1.5, label=lab)
 
     ax2.axhline(0.0, color="#333333", linestyle="-", linewidth=0.8, alpha=0.7)
-    # Mark nominal point (2 uW, +38.6%)
-    ax2.scatter([2.0], [38.6], color=C_BLUE, s=36, zorder=5)
+    # Compute nominal point (2 uW) and exact analytical break-even from radio_energy_model
+    e_nom, e_push_nom = radio_energy_model(30, 4, 4, P_wur_uW=2.0, t_wu_ms=2.0, false_wake_prob=0.0)
+    nom_sav = 100.0 * (1.0 - e_nom / e_push_nom)
+    e_zero_wur, _ = radio_energy_model(30, 4, 4, P_wur_uW=0.0, t_wu_ms=2.0, false_wake_prob=0.0)
+    p_wur_be = ((e_push_nom - e_zero_wur) / 30.0) * 1e3  # mW -> uW at delta_t = 30 s
+
+    ax2.scatter([2.0], [nom_sav], color=C_BLUE, s=36, zorder=5)
     ax2.annotate(
-        "Nominal (2 $\\mu$W)\n+38.6%",
-        xy=(2.0, 38.6), xytext=(3.6, 36.0),
+        f"Nominal (2 $\\mu$W)\n+{nom_sav:.1f}%",
+        xy=(2.0, nom_sav), xytext=(3.6, 36.0),
         fontsize=7.3, color=C_BLUE, fontweight="bold",
         arrowprops={"arrowstyle": "->", "color": C_BLUE, "lw": 0.9},
     )
-    # Mark break-even (~6.5 uW)
-    ax2.scatter([6.48], [0.0], color=C_GRAY, s=26, zorder=5)
+    ax2.scatter([p_wur_be], [0.0], color=C_GRAY, s=26, zorder=5)
     ax2.annotate(
-        "Break-even\n$\\approx 6.5\\,\\mu$W",
-        xy=(6.48, 0.0), xytext=(7.2, 13.0),
+        f"Break-even\n$\\approx {p_wur_be:.1f}\\,\\mu$W",
+        xy=(p_wur_be, 0.0), xytext=(7.2, 13.0),
         fontsize=7.3, color="#444444",
         arrowprops={"arrowstyle": "->", "color": "#444444", "lw": 0.8},
     )

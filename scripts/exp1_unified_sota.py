@@ -5,7 +5,7 @@ Produces all primary tables under one consistent protocol:
   - Chronological Train -> Out-of-Sample Val (calibrated c=2.0) -> Held-Out Test
   - Intel: train [0, 2000), held-out [6000, 32344) with 50 NON-OVERLAPPING windows (h=240)
   - Beijing: train [0, 2000), held-out [6000, 35063) with 50 NON-OVERLAPPING windows (h=240)
-  - KETI: train [0, 700), held-out [700, 2186) with 30 spaced windows (h=240)
+  - KETI: train [0, 700), held-out [700, 2186) with 6 non-overlapping windows (h=240)
   - Unified channel = severe_burst, metadata_noise = 0.25, SEED_BASE = 50260
   - Canonical CAW-VoU: per-arm (nocorr), exact pre-sorted ECDF, grace-accumulating debt (c=2.0)
 

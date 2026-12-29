@@ -76,7 +76,7 @@ def test_horizon_censored_episode():
 
 
 def test_left_censored_t0_episode_excluded():
-    """An episode already out-of-band at t = 0 is excluded as left-censored."""
+    """An episode already out-of-band at t = 0 is excluded as left-censored, while a genuine onset at warmup_slots > 0 is kept."""
     X = np.full((12, 1), 24.0)
     X[0:3, 0] = 33.0  # already unsafe at t = 0 -> excluded
     X[6:9, 0] = 33.0  # observed onset at t = 6 -> included
@@ -89,6 +89,15 @@ def test_left_censored_t0_episode_excluded():
     assert events[0]["onset_slot"] == 6
     assert events[0]["outcome"] == "detected"
     assert events[0]["delay"] == 2
+
+    # When warmup_slots == 6 and slot 5 was safe, onset at slot 6 is a genuine observed onset
+    events_w6 = evaluate_physical_episodes(X, delivered, held_unsafe, 18.0, 32.0, warmup_slots=6)
+    assert len(events_w6) == 1
+    assert events_w6[0]["onset_slot"] == 6
+
+    # When warmup_slots == 7 and slot 6 was already unsafe, episode is left-censored and excluded
+    events_w7 = evaluate_physical_episodes(X, delivered, held_unsafe, 18.0, 32.0, warmup_slots=7)
+    assert len(events_w7) == 0
 
 
 def test_episode_with_held_unsafe_record_included_and_flagged():
