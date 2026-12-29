@@ -20,10 +20,11 @@ Reference code, processed benchmark tables, and reproducibility scripts for the 
 ## Repository Structure
 
 ```text
-revision2_suites/        Revise-2 self-contained stress tests (Suite A + moving-block bootstrap),
-                         1330-episode physical detection sweep & Theorem 1 checks (Suite B),
-                         profiling/memory scaling up to N = 1000 & CC2420 WuR sensitivity (Suite C),
-                         8 regression tests (test_revision2.py), exported CSV/JSON logs, and SHA256SUMS.txt
+revision2_suites/        All 5 Revise-2 controlled suites (Suite A stress + moving-block bootstrap,
+                         Suite B 1265-episode physical detection & Theorem 1 checks,
+                         Suite C profiling/matched scaling up to N = 1000 & CC2420 WuR sensitivity,
+                         Suite D 4-regime matched component controls, Suite E burst-budget exploration),
+                         9 regression tests (test_revision2.py), 11 exported CSV/JSON logs, and SHA256SUMS.txt
 src/probe_transmit/      Real-trace benchmark simulator, Gilbert-Elliott channel filter, AR(1) forecast, and policies
 policies/                Real-trace baselines (AoII, VarRed, Whittle, MaxWeight, Drift-AoI, and index rules)
 scripts/                 Real-trace evaluation, calibration, and figure-generation scripts
@@ -75,11 +76,13 @@ See [`revision2_suites/README.md`](revision2_suites/README.md) for exact seed fo
 | Suite / Artifact | Reproduces | Revise-2 Manuscript / Supplement |
 | --- | --- | --- |
 | **Suite A** (`suite_a_raw.csv`, `suite_a_summary.json`, `suite_a_block_bootstrap.csv`) | 4 non-ideal stress tests (50 paired windows) + circular moving-block bootstrap (`Block 2, 5, 10`, `4000` resamples) | Table V, Fig. 3(a), Supplement Table VII |
-| **Suite B** (`suite_b_events.csv`, `suite_b_summary.json`) | Exact 1330-episode physical detection sweep (`Detected`, `Return`, `Censored`, conditional `Mean`/`P95`, `Age`) + Theorem 1 adversarial gap validation | Fig. 3(b), Fig. 5, Supplement Table IV |
-| **Suite C** (`suite_c_timed_slots.csv`, `suite_c_summary.json`) | Single-threaded component profiling, scaling up to `N = 1000`, peak traced memory (`tracemalloc`), CC2420 WuR sensitivity (`0.2135` vs. `0.3479 mJ/slot`, `+38.6%`) | Fig. 4, Supplement Tables VIII–X |
-| **Regression Tests** (`test_revision2.py`) | 8 unit/regression checks covering physical-episode edge cases, denominator invariance, Theorem 1 (including $\Delta V = 0$), and CC2420 energy | Data & Code Availability |
+| **Suite B** (`suite_b_events.csv`, `suite_b_summary.json`) | Exact 1265-episode physical detection sweep (`Detected`, `Return`, `Censored`, conditional `Mean`/`P95`, `Age`) + Theorem 1 adversarial gap validation | Fig. 3(b), Fig. 5, Supplement Table IV |
+| **Suite C** (`suite_c_timed_slots.csv`, `suite_c_summary.json`) | Single-threaded component profiling, matched-parameter scaling up to `N = 1000`, peak traced memory (`tracemalloc`), CC2420 WuR sensitivity (`0.2135` vs. `0.3479 mJ/slot`, `+38.6%`) | Fig. 4, Supplement Tables VIII–X |
+| **Suite D** (`suite_d_raw.csv`, `suite_d_summary.json`) | 5 matched component controls across 4 independent physical regimes (`Gaussian`, `Heavy tail`, `Bursts`, `Noisy meta.`, 50 replicates each), bootstrap CIs (`seed = 9000`), Holm rank tests | Table VI, Supplement Table V |
+| **Suite E** (`suite_e_budget.csv`, `suite_e_summary.json`) | Burst-budget exploration (`(0,4)`, `(2,4)`, `(4,4)`, `(0,8)`) on the shared 50 independent burst replicates | Section VI-F, Supplement Table VI |
+| **Regression Tests** (`test_revision2.py`) | 9 unit/regression checks covering physical-episode edge cases, `t=0` init semantics, denominator invariance, Theorem 1 ($\Delta V = 0$), CC2420 energy, matched controls, and split-safe `expand_virtual_loops` | Data & Code Availability |
 
-> **Scope note on matched-control & burst-budget suites:** The matched-control stress table (Revise-2 Main Table VI / Supplement Table V) and burst-budget exploration sweep (Supplement Table VI) rely on a separate synthetic generator script not yet archived in this repository. They are intentionally omitted rather than approximated with non-matching synthetic scripts. Timing measurements (`suite_c_timed_slots.csv`, `suite_c_summary.json`) are host-dependent; deterministic numerical quantities (`Suite A`, `Suite B`, CC2420 energy) match the manuscript tables exactly.
+> **Reproducibility note:** All deterministic numerical quantities across Suites A–E (`suite_a_*`, `suite_b_*`, `suite_d_*`, `suite_e_*`, CC2420 energy, scaling loss reductions) and split-safe Intel scalability (`docs/exp2_scalability_summary.csv`, Table VII) match the Revise-2 manuscript and supplement exactly. Timing observations (`suite_c_timed_slots.csv`, `suite_c_summary.json`) are host-dependent (reported on Apple M1 Pro, macOS arm64, Python 3.12.12, NumPy 2.3.5).
 
 ## Real-Trace Benchmark Codebase (`src/`, `policies/`, `scripts/`, `docs/`)
 
@@ -104,7 +107,7 @@ This repository also preserves the real-trace benchmark scripts and 20 processed
 ## Reproducibility & Environment Notes
 
 - **Verified environments:** Canonical numerical CSVs in `docs/` were validated on single-threaded (`OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1`) x86_64 Linux (`Python 3.11.14`, `NumPy 2.4.6`, `SciPy 1.17.1`, `Pandas 3.1.1`) and Apple Silicon macOS (`Python 3.12.12`, `NumPy 2.3.5`, `SciPy 1.16.3`). All 20 summary CSVs match across architectures to machine precision (`<= 3.55e-15`) for every deterministic policy; for `CAW-VoU`, `np.lexsort` tie-breaking yields exact `0.0` cross-platform variance. Minor platform differences (`x86_64` vs. `ARM64` `np.argsort` on equal-score ties) affect only un-broken ties in baseline comparators during zero/low-erasure probe sweeps (`exp6_probe_loss_sweep.csv`).
-- **Wall-clock timings:** `docs/exp1_singlethread_runtime.csv` reports the legacy Apple Silicon single-threaded timings cited in Revise-2 Section IV-F and Supplement Tables I–II (`0.56 ms/slot` vs. `34.49 ms/slot` for persistent-filter Whittle); re-running `exp1_unified_sota.py` refreshes wall-clock timings for the host CPU. Similarly, `revision2_suites/results/suite_c_summary.json` records host-dependent timings for the machine that executed `run_experiments.py` (whereas Revise-2 Section IV-F / Supplement Tables VIII–IX report the submission host's macOS arm64 / Python 3.12.10 / NumPy 2.4.3 run).
+- **Wall-clock timings:** `docs/exp1_singlethread_runtime.csv` reports the legacy Apple Silicon single-threaded timings cited in Revise-2 Section IV-F and Supplement Tables I–II (`0.56 ms/slot` vs. `34.49 ms/slot` for persistent-filter Whittle); re-running `exp1_unified_sota.py` refreshes wall-clock timings for the host CPU. `revision2_suites/results/suite_c_summary.json` records the single-threaded Apple M1 Pro timings cited in Revise-2 Section IV-F and Supplement Tables VIII–IX (`0.298 ms/slot` at `N = 30`, `1.212 ms/slot` at `N = 1000`).
 - **CSV identifiers & raw logs:** In `exp1_intel_sota_summary.csv` and `exp1_cross_dataset_summary.csv`, `DT+AoI` and `DT+AoI+debt` correspond to `Drift-AoI` and `Drift-AoI+debt` in the manuscript tables. Full per-window logs (`docs/*_raw.csv`) are excluded from version control and are regenerated locally when executing `exp1`–`exp4`.
 
 ## Datasets & Provenance

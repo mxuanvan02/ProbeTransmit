@@ -79,7 +79,7 @@ def main():
     ]
 
     for N, b in [(30, 4), (50, 7), (100, 13), (100, 4)]:
-        data_n = expand_virtual_loops(intel, N) if N > 30 else intel
+        data_n = expand_virtual_loops(intel, N, split_boundaries=(2000, 6000)) if N > 30 else intel
         trn = data_n[:2000]
         arn = AR1Model.fit(trn)
         arn.fit_empirical_residuals(trn, h_max=4)

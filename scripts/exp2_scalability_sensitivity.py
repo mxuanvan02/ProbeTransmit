@@ -184,7 +184,7 @@ def main():
             ("proportional_alpha", [(30, 4), (50, 7), (100, 13), (200, 27)]),
         ]:
             for N, b in specs:
-                data_n = intel if N == 30 else expand_virtual_loops(intel, N)
+                data_n = intel if N == 30 else expand_virtual_loops(intel, N, split_boundaries=(2000, 6000))
                 trn = data_n[:2000]
                 arn = AR1Model.fit(trn)
                 arn.fit_empirical_residuals(trn, h_max=4)

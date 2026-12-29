@@ -35,24 +35,41 @@ def load_numeric_panel(csv_path: Path | str | None = None, *, label: str = "prob
     return sub.to_numpy(dtype=float)
 
 
-def expand_virtual_loops(data: np.ndarray, target_n: int, seed: int = 1337) -> np.ndarray:
+def expand_virtual_loops(
+    data: np.ndarray,
+    target_n: int,
+    seed: int = 1337,
+    split_boundaries: tuple[int, ...] | None = None,
+) -> np.ndarray:
     """Construct virtual loops for hard scheduling stress.
 
     These are not new real sensors. They are deterministic transformations of the
-    real columns to create an N-loop scheduling stress test. We document this in
-    every paper claim that uses N > data.shape[1].
+    real columns to create an N-loop scheduling stress test. When
+    ``split_boundaries`` (e.g., ``(2000, 6000)``) is provided, circular phase
+    shifts are applied strictly within each chronological split so future test
+    or validation samples can never leak into earlier segments.
     """
     if target_n <= data.shape[1]:
         return data[:, :target_n]
+    T = data.shape[0]
+    if split_boundaries:
+        cuts = sorted({c for c in split_boundaries if 0 < c < T})
+        segments = list(zip([0] + cuts, cuts + [T]))
+    else:
+        segments = [(0, T)]
     rng = np.random.default_rng(seed)
     cols = []
-    t = np.arange(data.shape[0])
+    t_full = np.arange(T)
     for j in range(target_n):
         base = data[:, j % data.shape[1]]
-        shift = (j * 97) % max(len(base), 1)
-        x = np.roll(base, shift).astype(float)
-        x = x + 0.35 * np.sin(2 * np.pi * (t + 17 * j) / (12 * 24))
-        x = x + rng.normal(0.0, 0.08 + 0.01 * (j % 5), size=len(base))
+        x = np.empty(T, dtype=float)
+        for s0, s1 in segments:
+            seg = base[s0:s1]
+            seg_len = len(seg)
+            shift = (j * 97) % max(seg_len, 1)
+            x[s0:s1] = np.roll(seg, shift).astype(float)
+        x = x + 0.35 * np.sin(2 * np.pi * (t_full + 17 * j) / (12 * 24))
+        x = x + rng.normal(0.0, 0.08 + 0.01 * (j % 5), size=T)
         cols.append(x)
     return np.column_stack(cols)
 

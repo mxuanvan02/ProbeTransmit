@@ -1,11 +1,17 @@
 """
 Reproducible CAW-VoU Simulator and Baselines
 ============================================
-Implements Algorithm 1 (Unified CAW-VoU) and causal baselines matching
+Implements Algorithm 1 (Unified CAW-VoU), matched component controls, and
+causal baselines matching:
 "Threshold-Aware Probe-Then-Transmit Scheduling for Threshold-Critical IoT Monitoring".
 
-All experiments use explicit deterministic NumPy Generator seeds and export
-machine-readable CSV/JSON logs for full reproducibility.
+Timing convention (matching Section III and Algorithm 1):
+  - Input trace X_true has shape (T_eval + 1, N):
+      index 0 is initialization state X(0),
+      indices t = 1 .. T_eval are the T_eval active scheduling slots.
+  - At the start of slot t >= 1, a_phys counts prior unserved slots since the
+    last delivery (0 immediately after init/delivery), so the one-step-ahead
+    forecast at slot t corresponds to horizon k_i^- = min(a_phys + 1, h).
 """
 
 from __future__ import annotations
@@ -34,7 +40,6 @@ def t_ci_95(samples: np.ndarray) -> Tuple[float, float]:
     if n < 2:
         return mean, 0.0
     sd = float(np.std(arr, ddof=1))
-    # Accurate t_{0.975, n-1} for common n, with Cornish-Fisher approx otherwise
     t_table = {
         5: 2.5706, 9: 2.2622, 19: 2.0930, 29: 2.0452,
         49: 2.0096, 99: 1.9842,
@@ -49,7 +54,7 @@ def t_ci_95(samples: np.ndarray) -> Tuple[float, float]:
 
 
 def bootstrap_ci_95(samples: np.ndarray, n_boot: int = 2000, seed: int = 42) -> Tuple[float, float, float]:
-    """Return (mean, lo, hi) percentile 95% bootstrap CI."""
+    """Return (mean, lo, hi) percentile 95% i.i.d. bootstrap CI."""
     arr = np.asarray(samples, dtype=np.float64)
     rng = np.random.default_rng(seed)
     idx = rng.integers(0, len(arr), size=(n_boot, len(arr)))
@@ -137,7 +142,7 @@ def holm_adjust(p_values: List[float]) -> List[float]:
 
 
 # ---------------------------------------------------------------------------
-# Configuration matching Table 1 of the manuscript
+# Configuration matching Table I of the manuscript
 # ---------------------------------------------------------------------------
 
 @dataclass
@@ -174,6 +179,10 @@ class SimConfig:
     @property
     def pi_B(self) -> float:
         return self.p_gb / (self.p_gb + self.p_bg)
+
+    @property
+    def delta_V(self) -> float:
+        return self.G_max + self.lambda_safety
 
 
 # ---------------------------------------------------------------------------
@@ -216,8 +225,6 @@ def fit_ar1_and_ecdf(X_train: np.ndarray, cfg: SimConfig) -> FittedModel:
 
     ecdfs: List[np.ndarray] = []
     for k in range(1, cfg.h_ecdf + 1):
-        # k-step forecast mean from X_train[:-k]
-        # mu^(k)(t) = alpha^k * X(t-k) + beta * sum_{r=0}^{k-1} alpha^r
         a_pow = alpha ** k
         geom = np.ones(N, dtype=np.float64)
         geom_sq = np.ones(N, dtype=np.float64)
@@ -235,7 +242,7 @@ def fit_ar1_and_ecdf(X_train: np.ndarray, cfg: SimConfig) -> FittedModel:
 
 
 # ---------------------------------------------------------------------------
-# ECDF & VoU primitives
+# ECDF, Fusion, and VoU primitives
 # ---------------------------------------------------------------------------
 
 def ecdf_pvio_vec(mu: np.ndarray, sig2: np.ndarray, k_idx: np.ndarray,
@@ -258,9 +265,7 @@ def ecdf_pvio_vec(mu: np.ndarray, sig2: np.ndarray, k_idx: np.ndarray,
                 continue
             arr = ecdfs[k_val - 1]
             m = float(len(arr))
-            # F(z_min^-) = count(z_j < z_min) / m -> side='left'
             f_left = np.searchsorted(arr, z_min[mask], side="left") / m
-            # 1 - F(z_max) = count(z_j > z_max) / m -> 1 - side='right'/m
             f_right = 1.0 - np.searchsorted(arr, z_max[mask], side="right") / m
             res_big[mask] = np.clip(f_left + f_right, 0.0, 1.0)
         out[big] = res_big
@@ -288,7 +293,7 @@ def ecdf_pvio_fixed_k(mu: np.ndarray, sig2: np.ndarray, arr: np.ndarray,
 
 def student_t_irls_vec(mu_prior: np.ndarray, sig2_prior: np.ndarray,
                        m_obs: np.ndarray, sigma_meta: float, nu: float) -> Tuple[np.ndarray, np.ndarray]:
-    """2-iteration Student-t IRLS fusion (Eqs. 24-25)."""
+    """2-iteration Student-t IRLS fusion (Eqs. 23-24)."""
     if sigma_meta <= 0.0:
         return m_obs.copy(), np.zeros_like(sig2_prior)
     s2_meta = sigma_meta ** 2
@@ -304,6 +309,19 @@ def student_t_irls_vec(mu_prior: np.ndarray, sig2_prior: np.ndarray,
     return mu_post, sig2_post
 
 
+def gaussian_kalman_vec(mu_prior: np.ndarray, sig2_prior: np.ndarray,
+                        m_obs: np.ndarray, sigma_meta: float) -> Tuple[np.ndarray, np.ndarray]:
+    """Exact scalar Gaussian Kalman fusion for matched-control comparisons."""
+    if sigma_meta <= 0.0:
+        return m_obs.copy(), np.zeros_like(m_obs, dtype=np.float64)
+    s2_meta = sigma_meta ** 2
+    v0 = np.maximum(sig2_prior, 1e-12)
+    K = v0 / (v0 + s2_meta)
+    mu_post = mu_prior + K * (m_obs - mu_prior)
+    sig2_post = np.broadcast_to((1.0 - K) * v0, mu_post.shape).copy()
+    return mu_post, sig2_post
+
+
 def top_b_with_age_tiebreak(scores: np.ndarray, ages: np.ndarray, B: int) -> np.ndarray:
     """
     Deterministic top-B selection: descending score, ties broken by larger age,
@@ -314,14 +332,13 @@ def top_b_with_age_tiebreak(scores: np.ndarray, ages: np.ndarray, B: int) -> np.
     N = len(scores)
     if B >= N:
         return np.arange(N, dtype=np.int64)
-    # lexsort sorts by last key first -> primary key = -scores, secondary = -ages, tertiary = idx
     idx = np.arange(N, dtype=np.int64)
     order = np.lexsort((idx, -ages, -scores))
     return order[:B]
 
 
 # ---------------------------------------------------------------------------
-# Core simulation runner for CAW-VoU and causal baselines
+# Physical-episode detection evaluator (Section VI-E)
 # ---------------------------------------------------------------------------
 
 def evaluate_physical_episodes(
@@ -330,43 +347,45 @@ def evaluate_physical_episodes(
     held_unsafe_pre: np.ndarray,
     S_min: float,
     S_max: float,
-    warmup_slots: int = 0,
+    eval_start: int = 1,
 ) -> List[Dict[str, object]]:
     """
-    Evaluate maximal physical out-of-band episodes with observed onset.
+    Evaluate maximal physical out-of-band episodes with observed onset over
+    active evaluation slots t in [eval_start, T_total - 1].
 
-    An episode starts at slot t >= max(1, warmup_slots) when sensor i is inside
+    An episode starts at slot t >= eval_start when sensor i is inside
     [S_min, S_max] at t - 1 and outside at t (episodes already underway at
-    t = warmup_slots are excluded as left-censored). Detection occurs at the
-    first successful exact payload delivery during [onset, end]; delivery on the
-    onset slot yields delay 0. Undetected episodes that return inside the safe
-    band before T - 1 are labeled 'undetected_return'; undetected episodes still
-    open at t = T - 1 are labeled 'censored'. Episodes beginning when the held
+    t = eval_start - 1, including initialization t = 0, are excluded as
+    left-censored). Detection occurs at the first successful exact payload
+    delivery during [onset, end]; delivery on the onset slot yields delay 0.
+    Undetected episodes that return inside [S_min, S_max] before T_total - 1
+    are labeled 'undetected_return'; undetected episodes still open at
+    T_total - 1 are labeled 'censored'. Episodes beginning while the held
     record is already unsafe remain in the fixed physical denominator and are
     flagged via 'held_unsafe_at_onset'.
     """
-    T, N = X_true.shape
+    T_total, N = X_true.shape
     unsafe = (X_true < S_min) | (X_true > S_max)
     events: List[Dict[str, object]] = []
-    start_t = max(0, int(warmup_slots))
+    start_t = max(0, int(eval_start))
     for i in range(N):
         t = start_t
-        while t < T:
+        while t < T_total:
             if not unsafe[t, i]:
                 t += 1
                 continue
             onset = t
-            while t < T and unsafe[t, i]:
+            while t < T_total and unsafe[t, i]:
                 t += 1
             end = t - 1
-            # Exclude left-censored episodes already underway at evaluation start
+            # Exclude left-censored episodes already underway before evaluation start
             if onset == start_t and (start_t == 0 or unsafe[start_t - 1, i]):
                 continue
             del_rel = np.where(delivered_mat[onset : end + 1, i])[0]
             if len(del_rel) > 0:
                 outcome = "detected"
                 delay: Optional[int] = int(del_rel[0])
-            elif end == T - 1:
+            elif end == T_total - 1:
                 outcome = "censored"
                 delay = None
             else:
@@ -383,6 +402,10 @@ def evaluate_physical_episodes(
     return events
 
 
+# ---------------------------------------------------------------------------
+# Core simulation runner for CAW-VoU, matched controls, and causal baselines
+# ---------------------------------------------------------------------------
+
 @dataclass
 class RunMetrics:
     mean_loss: float
@@ -392,10 +415,6 @@ class RunMetrics:
     max_phys_age: int
     max_sel_gap_pay: int
     max_sel_gap_pr: int
-    det_delay_mean: float
-    det_delay_p95: float
-    det_delay_max: int
-    n_excursions: int
     slot_times_ms: Optional[np.ndarray] = None
     component_times_ms: Optional[Dict[str, float]] = None
     physical_episodes: Optional[List[Dict[str, object]]] = None
@@ -411,20 +430,33 @@ def simulate_window(
     profile_components: bool = False,
     warmup_slots: int = 0,
     record_episodes: bool = False,
+    fusion_mode: str = "student_t",
+    stage1_mode: str = "shadow_voi",
 ) -> RunMetrics:
     """
-    Simulate one T-slot window of shape (T, N) under the specified policy.
+    Simulate active slots t = 1 .. T_total - 1 of trace X_true (shape (T_total, N)),
+    where X_true[0] is the t = 0 initialization state (matching Algorithm 1).
 
     Policies supported:
       - "CAW-VoU": canonical Algorithm 1 (grace debt c=2, w_pay=1.0, w_pr=0.05)
+                   supports matched-control overrides via fusion_mode in
+                   {"student_t", "gaussian"} and stage1_mode in
+                   {"shadow_voi", "prior_vou", "age"}.
       - "CAW-VoU-nodebt": Algorithm 1 with w_debt_pay = w_debt_pr = 0
       - "CAW-VoU-c0": Algorithm 1 with c_grace = 0
-      - "MaxWeight-VoU": age-weighted VoU without persistent Student-t / VoI
+      - "MaxWeight-VoU": age-weighted VoU without persistent belief / IRLS
       - "MaxAoI": Stage-1 MaxAoI probing + baseline Stage-2 VoU
       - "AoII-belief": belief-based AoII probing + baseline Stage-2
       - "VoU-nodebt": Stage-1 prior VoU + Stage-2 VoU without persistent belief/debt
     """
-    T, N = X_true.shape
+    T_total, N = X_true.shape
+    if T_total < 2:
+        raise ValueError("X_true must contain initialization X(0) plus at least 1 active slot.")
+    eval_start = 1 + int(warmup_slots)
+    if eval_start >= T_total:
+        raise ValueError(f"warmup_slots={warmup_slots} leaves no active slots in length {T_total}.")
+    eval_slots = T_total - eval_start
+
     rng = np.random.default_rng(seed)
 
     B_pr = cfg.B_pr
@@ -434,18 +466,18 @@ def simulate_window(
     dS2 = dS * dS
 
     # Pre-generate paired Gilbert-Elliott channel states, probe noise, and uniform draws
-    # so all policies see identical channel/noise realizations for the same seed!
-    ch_bad = np.zeros((T, N), dtype=bool)
+    # so all policies see identical realizations for the same seed.
+    ch_bad = np.zeros((T_total, N), dtype=bool)
     ch_bad[0] = rng.random(N) < cfg.pi_B
-    u_trans = rng.random((T, N))
-    for t in range(1, T):
+    u_trans = rng.random((T_total, N))
+    for t in range(1, T_total):
         stay_bad = ch_bad[t - 1] & (u_trans[t] >= cfg.p_bg)
         go_bad = (~ch_bad[t - 1]) & (u_trans[t] < cfg.p_gb)
         ch_bad[t] = stay_bad | go_bad
 
-    u_pay_ok = rng.random((T, N))
-    u_pr_ok = rng.random((T, N))
-    eta_meta = rng.normal(0.0, cfg.sigma_meta, size=(T, N))
+    u_pay_ok = rng.random((T_total, N))
+    u_pr_ok = rng.random((T_total, N))
+    eta_meta = rng.normal(0.0, cfg.sigma_meta, size=(T_total, N))
 
     # Policy-specific debt parameters
     if policy == "CAW-VoU-nodebt":
@@ -459,9 +491,8 @@ def simulate_window(
     tau0_pay = int(math.floor(c_gr * N / B_pay)) if B_pay > 0 else 0
     quad_w = np.asarray(cfg.quad_weights, dtype=np.float64)
     quad_z = model.quad_z
-    Q = len(quad_z)
 
-    # Initial state at t=0
+    # Algorithm 1 initialization at t = 0
     X_rep = X_true[0].copy()
     mu = X_true[0].copy()
     sig2 = np.zeros(N, dtype=np.float64)
@@ -479,16 +510,10 @@ def simulate_window(
     max_sel_gap_pay = 0
     max_sel_gap_pr = 0
 
-    # Excursion detection delay tracking:
-    # When sensor i exits [S_min, S_max] while X_rep is safe, record onset slot.
-    # Delay ends when delivered (o_i=1) or when sensor returns inside band.
-    in_undetected_exc = np.zeros(N, dtype=bool)
-    exc_start = np.zeros(N, dtype=np.int64)
-    det_delays: List[int] = []
-    delivered_mat = np.zeros((T, N), dtype=bool) if record_episodes else None
-    held_unsafe_pre = np.zeros((T, N), dtype=bool) if record_episodes else None
+    delivered_mat = np.zeros((T_total, N), dtype=bool) if record_episodes else None
+    held_unsafe_pre = np.zeros((T_total, N), dtype=bool) if record_episodes else None
 
-    slot_times = np.empty(T, dtype=np.float64) if profile_components else None
+    slot_times = np.empty(T_total, dtype=np.float64) if profile_components else None
     comp_acc = {
         "ch_prior": 0.0,
         "ar1_belief": 0.0,
@@ -501,49 +526,49 @@ def simulate_window(
     }
 
     is_caw = policy.startswith("CAW-VoU")
+    use_gauss_fusion = (fusion_mode == "gaussian")
 
-    for t in range(T):
+    # Active slots t = 1 .. T_total - 1 (matching Algorithm 1)
+    for t in range(1, T_total):
         t_slot_0 = time.perf_counter()
         if record_episodes:
             held_unsafe_pre[t] = (X_rep < S_min) | (X_rep > S_max)
 
-        # 1. Channel prior update
+        # 1. Channel prior update (Eqs. 3, 5)
         t0 = time.perf_counter() if profile_components else 0.0
         p_bar_B = p_hat_B * (1.0 - cfg.p_bg) + (1.0 - p_hat_B) * cfg.p_gb
         p_succ = np.maximum(cfg.p_min, p_bar_B * cfg.p_ok_B + (1.0 - p_bar_B) * cfg.p_ok_G)
         if B_pr > 0:
             a_pr += 1
         a_pay += 1
-        if t >= warmup_slots:
+        if t >= eval_start:
             if B_pr > 0:
                 max_sel_gap_pr = max(max_sel_gap_pr, int(np.max(a_pr)))
             max_sel_gap_pay = max(max_sel_gap_pay, int(np.max(a_pay)))
-        if profile_components and t >= warmup_slots:
+        if profile_components and t >= eval_start:
             comp_acc["ch_prior"] += (time.perf_counter() - t0) * 1e3
 
-        # 2. Prior state belief propagation
+        # 2. Prior state belief propagation (Eqs. 6-7) & aligned ECDF horizon k_i^- = min(a_i + 1, h)
         t0 = time.perf_counter() if profile_components else 0.0
         if is_caw:
             mu_minus = model.alpha * mu + model.beta
             sig2_minus = (model.alpha ** 2) * sig2 + (model.sigma_w ** 2)
         else:
-            # Non-persistent baselines propagate from held X_rep using payload age
-            age_eff = np.maximum(a_phys, 1)
+            age_eff = a_phys + 1
             a_pow = model.alpha ** age_eff
-            # sum_{r=0}^{age-1} alpha^r = (1 - alpha^age)/(1 - alpha)
             denom1 = np.maximum(1.0 - model.alpha, 1e-6)
             denom2 = np.maximum(1.0 - model.alpha ** 2, 1e-6)
             mu_minus = a_pow * X_rep + model.beta * (1.0 - a_pow) / denom1
             sig2_minus = (model.sigma_w ** 2) * (1.0 - model.alpha ** (2 * age_eff)) / denom2
-        k_minus = np.clip(np.maximum(a_phys, 1), 1, cfg.h_ecdf)
-        if profile_components and t >= warmup_slots:
+        k_minus = np.clip(a_phys + 1, 1, cfg.h_ecdf)
+        if profile_components and t >= eval_start:
             comp_acc["ar1_belief"] += (time.perf_counter() - t0) * 1e3
 
-        # 3. Grace-period debt
+        # 3. Grace-period debt (Eq. 20)
         t0 = time.perf_counter() if profile_components else 0.0
         D_pr = np.maximum(a_pr - tau0_pr, 0) * (B_pr / N) if B_pr > 0 else np.zeros(N)
         D_pay = np.maximum(a_pay - tau0_pay, 0) * (B_pay / N) if B_pay > 0 else np.zeros(N)
-        if profile_components and t >= warmup_slots:
+        if profile_components and t >= eval_start:
             comp_acc["debt"] += (time.perf_counter() - t0) * 1e3
 
         safe_ind = ((X_rep >= S_min) & (X_rep <= S_max)).astype(np.float64)
@@ -554,79 +579,82 @@ def simulate_window(
             P_set = np.empty(0, dtype=np.int64)
         else:
             if is_caw:
-                track_gap_prior = np.minimum(((mu_minus - X_rep) ** 2) / dS2, cfg.G_max)
-                pvio_prior = ecdf_pvio_vec(mu_minus, sig2_minus, k_minus, model.ecdfs, S_min, S_max)
-                vou_prior = track_gap_prior + cfg.lambda_safety * pvio_prior * safe_ind
-                if 1 <= B_pay < N:
-                    S_prior = p_succ * vou_prior + w_pay * D_pay
-                    # B_pay-th largest score
-                    theta = float(np.partition(S_prior, N - B_pay)[N - B_pay])
-                    # Vectorized Q-point quadrature over (N, Q)
-                    sig_minus = np.sqrt(np.maximum(sig2_minus, 0.0))
-                    m_cand = mu_minus[:, None] + sig_minus[:, None] * quad_z[None, :]
-                    mu_q, sig2_q = student_t_irls_vec(
-                        mu_minus[:, None], sig2_minus[:, None], m_cand, cfg.sigma_meta, cfg.nu
-                    )
-                    tg_q = np.minimum(((mu_q - X_rep[:, None]) ** 2) / dS2, cfg.G_max)
-                    pvio_q = ecdf_pvio_fixed_k(mu_q, sig2_q, model.ecdfs[0], S_min, S_max)
-                    vou_q = tg_q + cfg.lambda_safety * pvio_q * safe_ind[:, None]
-                    S_post_q = p_succ[:, None] * vou_q + (w_pay * D_pay)[:, None]
-                    exp_excess = np.sum(quad_w[None, :] * np.maximum(S_post_q - theta, 0.0), axis=1)
-                    voi = np.maximum(exp_excess - np.maximum(S_prior - theta, 0.0), 0.0)
+                if stage1_mode == "age":
+                    idx_pr = (a_phys + 1).astype(np.float64)
                 else:
-                    voi = p_succ * vou_prior
-                idx_pr = voi + w_pr * D_pr
+                    track_gap_prior = np.minimum(((mu_minus - X_rep) ** 2) / dS2, cfg.G_max)
+                    pvio_prior = ecdf_pvio_vec(mu_minus, sig2_minus, k_minus, model.ecdfs, S_min, S_max)
+                    vou_prior = track_gap_prior + cfg.lambda_safety * pvio_prior * safe_ind
+                    if stage1_mode == "prior_vou" or not (1 <= B_pay < N):
+                        voi = p_succ * vou_prior
+                    else:
+                        S_prior = p_succ * vou_prior + w_pay * D_pay
+                        theta = float(np.partition(S_prior, N - B_pay)[N - B_pay])
+                        sig_minus = np.sqrt(np.maximum(sig2_minus, 0.0))
+                        m_cand = mu_minus[:, None] + sig_minus[:, None] * quad_z[None, :]
+                        if use_gauss_fusion:
+                            mu_q, sig2_q = gaussian_kalman_vec(
+                                mu_minus[:, None], sig2_minus[:, None], m_cand, cfg.sigma_meta
+                            )
+                        else:
+                            mu_q, sig2_q = student_t_irls_vec(
+                                mu_minus[:, None], sig2_minus[:, None], m_cand, cfg.sigma_meta, cfg.nu
+                            )
+                        tg_q = np.minimum(((mu_q - X_rep[:, None]) ** 2) / dS2, cfg.G_max)
+                        pvio_q = ecdf_pvio_fixed_k(mu_q, sig2_q, model.ecdfs[0], S_min, S_max)
+                        vou_q = tg_q + cfg.lambda_safety * pvio_q * safe_ind[:, None]
+                        S_post_q = p_succ[:, None] * vou_q + (w_pay * D_pay)[:, None]
+                        exp_excess = np.sum(quad_w[None, :] * np.maximum(S_post_q - theta, 0.0), axis=1)
+                        voi = np.maximum(exp_excess - np.maximum(S_prior - theta, 0.0), 0.0)
+                    idx_pr = voi + w_pr * D_pr
             elif policy == "MaxAoI":
-                idx_pr = a_phys.astype(np.float64)
+                idx_pr = (a_phys + 1).astype(np.float64)
             elif policy == "AoII-belief":
                 pvio_prior = ecdf_pvio_vec(mu_minus, sig2_minus, k_minus, model.ecdfs, S_min, S_max)
-                idx_pr = a_phys * np.maximum(pvio_prior, 0.05)
+                idx_pr = (a_phys + 1) * np.maximum(pvio_prior, 0.05)
             elif policy == "MaxWeight-VoU":
                 track_gap_prior = np.minimum(((mu_minus - X_rep) ** 2) / dS2, cfg.G_max)
                 pvio_prior = ecdf_pvio_vec(mu_minus, sig2_minus, k_minus, model.ecdfs, S_min, S_max)
                 vou_prior = track_gap_prior + cfg.lambda_safety * pvio_prior * safe_ind
-                idx_pr = p_succ * vou_prior * np.maximum(a_phys, 1)
+                idx_pr = p_succ * vou_prior * (a_phys + 1)
             else:  # VoU-nodebt
                 track_gap_prior = np.minimum(((mu_minus - X_rep) ** 2) / dS2, cfg.G_max)
                 pvio_prior = ecdf_pvio_vec(mu_minus, sig2_minus, k_minus, model.ecdfs, S_min, S_max)
                 idx_pr = p_succ * (track_gap_prior + cfg.lambda_safety * pvio_prior * safe_ind)
 
-            if profile_components and t >= warmup_slots:
+            if profile_components and t >= eval_start:
                 comp_acc["stage1_voi"] += (time.perf_counter() - t0) * 1e3
             t0 = time.perf_counter() if profile_components else 0.0
             P_set = top_b_with_age_tiebreak(idx_pr, a_pr, B_pr)
-            if profile_components and t >= warmup_slots:
+            if profile_components and t >= eval_start:
                 comp_acc["stage1_sort"] += (time.perf_counter() - t0) * 1e3
 
-        # 5. Stage 1 reception & Student-t IRLS fusion
+        # 5. Stage 1 reception & metadata fusion (Eqs. 23-24)
         t0 = time.perf_counter() if profile_components else 0.0
         mu_plus = mu_minus.copy()
         sig2_plus = sig2_minus.copy()
         k_plus = k_minus.copy()
 
         if len(P_set) > 0:
-            # Check probe erasures
             pr_recv = u_pr_ok[t, P_set] >= cfg.q_pr
             recv_ids = P_set[pr_recv]
             if len(recv_ids) > 0:
                 m_obs = X_true[t, recv_ids] + eta_meta[t, recv_ids]
-                if is_caw:
+                if is_caw and not use_gauss_fusion:
                     mp, sp2 = student_t_irls_vec(
                         mu_minus[recv_ids], sig2_minus[recv_ids], m_obs, cfg.sigma_meta, cfg.nu
                     )
-                    mu_plus[recv_ids] = mp
-                    sig2_plus[recv_ids] = sp2
                 else:
-                    # Simple direct/Kalman fusion for baseline Stage 2
-                    s2m = cfg.sigma_meta ** 2
-                    K = sig2_minus[recv_ids] / (sig2_minus[recv_ids] + s2m + 1e-12)
-                    mu_plus[recv_ids] = mu_minus[recv_ids] + K * (m_obs - mu_minus[recv_ids])
-                    sig2_plus[recv_ids] = (1.0 - K) * sig2_minus[recv_ids]
+                    mp, sp2 = gaussian_kalman_vec(
+                        mu_minus[recv_ids], sig2_minus[recv_ids], m_obs, cfg.sigma_meta
+                    )
+                mu_plus[recv_ids] = mp
+                sig2_plus[recv_ids] = sp2
                 k_plus[recv_ids] = 1
-        if profile_components and t >= warmup_slots:
+        if profile_components and t >= eval_start:
             comp_acc["irls_fusion"] += (time.perf_counter() - t0) * 1e3
 
-        # 6. Stage 2: Payload index & selection
+        # 6. Stage 2: Payload index & selection (Eq. 25)
         t0 = time.perf_counter() if profile_components else 0.0
         track_gap_post = np.minimum(((mu_plus - X_rep) ** 2) / dS2, cfg.G_max)
         pvio_post = ecdf_pvio_vec(mu_plus, sig2_plus, k_plus, model.ecdfs, S_min, S_max)
@@ -635,14 +663,14 @@ def simulate_window(
         if is_caw:
             idx_pay = p_succ * vou_post + w_pay * D_pay
         elif policy == "MaxWeight-VoU":
-            idx_pay = p_succ * vou_post + 0.02 * (a_phys ** 2) / N
+            idx_pay = p_succ * vou_post + 0.02 * ((a_phys + 1) ** 2) / N
         elif policy == "AoII-belief":
-            idx_pay = p_succ * (a_phys * pvio_post + track_gap_post)
+            idx_pay = p_succ * ((a_phys + 1) * pvio_post + track_gap_post)
         else:  # MaxAoI / VoU-nodebt shared baseline Stage 2
             idx_pay = p_succ * vou_post
 
         U_set = top_b_with_age_tiebreak(idx_pay, a_pay, B_pay)
-        if profile_components and t >= warmup_slots:
+        if profile_components and t >= eval_start:
             comp_acc["stage2_vou_sort"] += (time.perf_counter() - t0) * 1e3
 
         # 7. Payload transmission outcomes (with optional state-dependent failure)
@@ -656,7 +684,7 @@ def simulate_window(
             ok_u = u_pay_ok[t, U_set] < p_true_u
             delivered[U_set] = ok_u
 
-            # Update channel belief for U_set (nominal filter Eq. 9)
+            # Nominal channel belief update for U_set (Eq. 4)
             o_u = ok_u.astype(np.float64)
             L_B = np.clip((cfg.p_ok_B ** o_u) * ((1.0 - cfg.p_ok_B) ** (1.0 - o_u)), 1e-3, 1.0 - 1e-3)
             L_G = np.clip((cfg.p_ok_G ** o_u) * ((1.0 - cfg.p_ok_G) ** (1.0 - o_u)), 1e-3, 1.0 - 1e-3)
@@ -684,14 +712,14 @@ def simulate_window(
 
         mu = mu_plus
         sig2 = sig2_plus
-        if profile_components and t >= warmup_slots:
+        if profile_components and t >= eval_start:
             comp_acc["ch_post"] += (time.perf_counter() - t0) * 1e3
 
         if profile_components:
             slot_times[t] = (time.perf_counter() - t_slot_0) * 1e3
 
-        # 8. Evaluate end-of-slot safety-critical loss (Eq. 15) & detection delay
-        if t >= warmup_slots:
+        # 8. Evaluate end-of-slot threshold-critical loss (Eq. 13) & overshoot (Eq. 27)
+        if t >= eval_start:
             err = X_true[t] - X_rep
             out_true = (X_true[t] < S_min) | (X_true[t] > S_max)
             in_rep = (X_rep >= S_min) & (X_rep <= S_max)
@@ -710,31 +738,6 @@ def simulate_window(
             max_over = max(max_over, float(np.max(over)))
             max_phys_age = max(max_phys_age, int(np.max(a_phys)))
 
-            # Detection delay tracking
-            new_exc = missed & (~in_undetected_exc)
-            if np.any(new_exc):
-                in_undetected_exc[new_exc] = True
-                exc_start[new_exc] = t
-            resolved = in_undetected_exc & (~missed)
-            if np.any(resolved):
-                for idx_r in np.where(resolved)[0]:
-                    det_delays.append(int(t - exc_start[idx_r]))
-                in_undetected_exc[resolved] = False
-
-    # Close any still-open excursions at horizon end
-    if np.any(in_undetected_exc):
-        for idx_r in np.where(in_undetected_exc)[0]:
-            det_delays.append(int(T - exc_start[idx_r]))
-
-    eval_slots = max(T - warmup_slots, 1)
-    if len(det_delays) > 0:
-        dd_arr = np.asarray(det_delays, dtype=np.float64)
-        dd_mean = float(np.mean(dd_arr))
-        dd_p95 = float(np.percentile(dd_arr, 95))
-        dd_max = int(np.max(dd_arr))
-    else:
-        dd_mean, dd_p95, dd_max = 0.0, 0.0, 0
-
     comp_means = None
     if profile_components:
         comp_means = {k: v / eval_slots for k, v in comp_acc.items()}
@@ -742,7 +745,7 @@ def simulate_window(
     phys_episodes = None
     if record_episodes:
         phys_episodes = evaluate_physical_episodes(
-            X_true, delivered_mat, held_unsafe_pre, S_min, S_max, warmup_slots=warmup_slots
+            X_true, delivered_mat, held_unsafe_pre, S_min, S_max, eval_start=eval_start
         )
 
     return RunMetrics(
@@ -753,11 +756,7 @@ def simulate_window(
         max_phys_age=max_phys_age,
         max_sel_gap_pay=max_sel_gap_pay,
         max_sel_gap_pr=max_sel_gap_pr,
-        det_delay_mean=dd_mean,
-        det_delay_p95=dd_p95,
-        det_delay_max=dd_max,
-        n_excursions=len(det_delays),
-        slot_times_ms=slot_times[warmup_slots:] if profile_components else None,
+        slot_times_ms=slot_times[eval_start:] if profile_components else None,
         component_times_ms=comp_means,
         physical_episodes=phys_episodes,
     )
