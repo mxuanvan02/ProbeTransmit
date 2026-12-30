@@ -13,7 +13,7 @@ import matplotlib.pyplot as plt
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 RES_DIR = os.path.join(BASE_DIR, "results")
-FIG_DIR = os.path.join(os.path.dirname(BASE_DIR), "figures")
+FIG_DIR = os.path.join(BASE_DIR, "figures")
 os.makedirs(FIG_DIR, exist_ok=True)
 
 # Consistent IEEE-ready typography and color-blind-safe palette

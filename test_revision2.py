@@ -1,7 +1,7 @@
 """
 Regression tests for the Revise-2 controlled stress, physical-episode
 detection, Theorem 1 selection-gap bound, moving-block bootstrap, matched
-component controls, CC2420 WuR energy, and split-safe virtual-loop expansion.
+component controls, CC2420 WuR energy, and strict runtime causality.
 """
 
 from __future__ import annotations
@@ -10,11 +10,9 @@ import os
 import sys
 import numpy as np
 
-SUITE_DIR = os.path.dirname(os.path.abspath(__file__))
-REPO_ROOT = os.path.dirname(SUITE_DIR)
-for p in (SUITE_DIR, os.path.join(REPO_ROOT, "src")):
-    if p not in sys.path:
-        sys.path.insert(0, p)
+REPO_DIR = os.path.dirname(os.path.abspath(__file__))
+if REPO_DIR not in sys.path:
+    sys.path.insert(0, REPO_DIR)
 
 from caw_vou_sim import (
     SimConfig,
@@ -31,7 +29,6 @@ from run_experiments import (
     run_adversarial_gap_check,
     theorem1_bound,
 )
-from probe_transmit.data import expand_virtual_loops
 
 
 def test_onset_slot_delivery_has_zero_delay():
@@ -181,8 +178,8 @@ def test_theorem1_selection_gap_bound_including_zero_delta_v():
     assert obs_rat <= bound_rat
 
 
-def test_cc2420_energy_block_bootstrap_and_split_safe_virtual_loops():
-    """CC2420 energy matches closed-form model, moving-block bootstrap is deterministic, and virtual loops have zero future leakage."""
+def test_cc2420_energy_and_moving_block_bootstrap():
+    """CC2420 energy matches closed-form model and circular moving-block bootstrap is deterministic."""
     e_44, e_push = radio_energy_model(30, 4, 4, P_wur_uW=2.0, t_wu_ms=2.0, false_wake_prob=0.0)
     e_08, _ = radio_energy_model(30, 0, 8, P_wur_uW=2.0, t_wu_ms=2.0, false_wake_prob=0.0)
     savings_pct = 100.0 * (1.0 - e_44 / e_push)
@@ -198,15 +195,28 @@ def test_cc2420_energy_block_bootstrap_and_split_safe_virtual_loops():
     assert r1 == r2
     assert r1[1] < r1[0] < r1[2]
 
-    # Zero-leakage check: modifying test segment [200:] must leave train segment [:100] bit-for-bit identical
-    base = np.ones((400, 10), dtype=float) * 25.0
-    base_mod = base.copy()
-    base_mod[200:, :] = 999.0
-    exp1 = expand_virtual_loops(base, 50, seed=1337, split_boundaries=(100, 200))
-    exp2 = expand_virtual_loops(base_mod, 50, seed=1337, split_boundaries=(100, 200))
-    assert np.array_equal(exp1[:100], exp2[:100])
-    assert np.array_equal(exp1[100:200], exp2[100:200])
-    assert not np.array_equal(exp1[200:], exp2[200:])
+
+def test_strict_causality_no_future_leakage():
+    """Mutating future states X[31:] inside the full trace cannot alter decisions/outcomes on slots 1..30."""
+    cfg = SimConfig(N=12, B_pr=2, B_pay=2, T=50)
+    rng = np.random.default_rng(2026)
+    X_tr, a, b, sw = gen_base_ar1_t3(200, 12, rng, df=3.0)
+    mod = fit_ar1_and_ecdf(X_tr, cfg)
+
+    X_full = gen_ar1_with_params(51, a, b, sw, rng, df=3.0)
+    # Inject deterministic early excursions ending strictly before slot 30
+    X_full[10:15, 0] = 35.0
+    X_full[18:24, 3] = 15.0
+    X_mut = X_full.copy()
+    X_mut[31:, :] = 1000.0  # extreme future perturbation passed inside X_true
+
+    for pol in ("CAW-VoU", "CAW-VoU-nodebt", "MaxWeight-VoU", "MaxAoI", "AoII-belief"):
+        m_clean = simulate_window(X_full, mod, cfg, policy=pol, seed=77, record_episodes=True)
+        m_mut = simulate_window(X_mut, mod, cfg, policy=pol, seed=77, record_episodes=True)
+        early_clean = [e for e in (m_clean.physical_episodes or []) if int(e["end_slot"]) < 30]
+        early_mut = [e for e in (m_mut.physical_episodes or []) if int(e["end_slot"]) < 30]
+        assert len(early_clean) >= 2
+        assert early_clean == early_mut
 
 
 def test_matched_controls_modes_run_and_preserve_parity():
