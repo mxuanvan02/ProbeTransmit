@@ -111,7 +111,7 @@ def make_fig_robustness_delay():
     ax2.set_ylabel("Delay among detected episodes (slots)")
     ax2.set_ylim(0.0, max(8.8, max(dd_p95) * 1.15))
     ax2.grid(axis="y", zorder=0)
-    ax2.set_title("(b) Physical-episode Detection Outcomes", pad=34)
+    ax2.set_title("(b) Physical-Episode Detection Outcomes", pad=34)
 
     ax2r = ax2.twinx()
     l3 = ax2r.plot(
@@ -150,7 +150,7 @@ def make_fig_scalability_energy():
     mem_mb = [r["peak_mem_MB"] for r in srows]
 
     l1 = ax1.plot(Ns, mean_ms, "-o", color=C_BLUE, markersize=4.5, linewidth=1.4, label="Mean runtime (ms)")
-    l2 = ax1.plot(Ns, p99_ms, "--s", color=C_ORANGE, markersize=4.0, linewidth=1.2, label="P99 runtime (ms)")
+    l2 = ax1.plot(Ns, p99_ms, "--s", color=C_ORANGE, markersize=4.0, linewidth=1.2, label="p99 runtime (ms)")
     ax1.set_xlabel("Number of Sensors $N$ (proportional $B$)")
     ax1.set_ylabel("Per-Slot Latency (ms, $\\downarrow$)", color=C_BLUE)
     ax1.tick_params(axis="y", labelcolor=C_BLUE)
@@ -242,7 +242,7 @@ def make_fig_scalability_energy():
     print("Saved:", out_path)
 
 
-def make_fig_thm2_validation():
+def make_fig_thm1_validation():
     sb = load_json("suite_b_summary.json")
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.16, 2.95), dpi=300)
@@ -278,17 +278,17 @@ def make_fig_thm2_validation():
     b2 = ax2.bar(x2, [r["obs_c2"] for r in anb], width=w * 0.92, color=C_BLUE, label="Obs. ($c = 2$)", zorder=3)
     b3 = ax2.bar(x2 + w, [r["H_c2"] for r in anb], width=w * 0.92, color="#888888", label="Bound ($c = 2$)", zorder=3)
 
-    for bars in (b2, b3):
+    for bars, dx in ((b2, -0.04), (b3, 0.04)):
         for bar in bars:
             h = bar.get_height()
             ax2.text(
-                bar.get_x() + bar.get_width() / 2.0, h + 2.5, f"{int(h)}",
-                ha="center", va="bottom", fontsize=6.6, color="#333333"
+                bar.get_x() + bar.get_width() / 2.0 + dx, h + 2.5, f"{int(h)}",
+                ha="center", va="bottom", fontsize=6.5, color="#333333"
             )
 
     ax2.set_xticks(x2)
     ax2.set_xticklabels(nb_labels)
-    ax2.set_xlabel("Network Configuration $(N, B)$ ($w_{\\mathrm{debt}} = 1.0$)")
+    ax2.set_xlabel("Network Configuration $(N, B)$ ($w_{\\mathrm{debt}}^{\\mathrm{pay}} = 1.0$)")
     ax2.set_ylabel("Largest observed gap (slots)")
     ax2.set_ylim(0, max(145, max(r["H_c2"] for r in anb) * 1.16))
     ax2.grid(axis="y", zorder=0)
@@ -298,7 +298,7 @@ def make_fig_thm2_validation():
         frameon=False, columnspacing=0.8, handletextpad=0.4
     )
 
-    out_path = os.path.join(FIG_DIR, "fig_thm2_validation.pdf")
+    out_path = os.path.join(FIG_DIR, "fig_thm1_validation.pdf")
     fig.savefig(out_path, bbox_inches="tight")
     plt.close(fig)
     print("Saved:", out_path)
@@ -307,4 +307,4 @@ def make_fig_thm2_validation():
 if __name__ == "__main__":
     make_fig_robustness_delay()
     make_fig_scalability_energy()
-    make_fig_thm2_validation()
+    make_fig_thm1_validation()

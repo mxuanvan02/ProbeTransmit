@@ -23,15 +23,15 @@ results/              Exported raw/summary CSV & JSON outputs + SHA256SUMS.txt
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
-# Reproduce all five controlled suites (single-threaded)
+# Verify shipped artifact hashes and unit tests
+(cd results && shasum -a 256 -c SHA256SUMS.txt)
+pytest -q
+
+# Regenerate all five controlled suites (single-threaded) and figures
 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
 VECLIB_MAXIMUM_THREADS=1 NUMEXPR_NUM_THREADS=1 \
 python3 run_experiments.py
-
-# Generate figures, run tests, and verify artifact integrity
 python3 generate_figures.py
-pytest -q
-(cd results && shasum -a 256 -c SHA256SUMS.txt)
 ```
 
 ## Mapping to Paper Tables & Figures
@@ -40,15 +40,15 @@ pytest -q
 | --- | --- | --- | --- |
 | **Suite A** (Non-ideal stress + moving-block CIs) | `suite_a_raw.csv`, `suite_a_block_bootstrap.csv`, `suite_a_summary.json` | Table VII, Fig. 3(a) | Table VII |
 | **Suite B** (1265-episode detection + Theorem 1) | `suite_b_events.csv`, `suite_b_summary.json` | Fig. 3(b), Fig. 4 | Table IV |
-| **Suite C** (Profiling, scaling `N≤1000`, CC2420 energy) | `suite_c_timed_slots.csv`, `suite_c_summary.json` | Table IX, Fig. 5 | Tables VIII–X |
+| **Suite C** (Profiling, scaling `N≤1000`, CC2420 energy) | `suite_c_timed_slots.csv`, `suite_c_summary.json` | Sec. IV-F, Table IX (`mJ/slot`), Fig. 5 | Tables VIII–X |
 | **Suite D** (Matched component controls, 4 regimes) | `suite_d_raw.csv`, `suite_d_summary.json` | Table VI | Table V |
 | **Suite E** (Burst-budget exploration) | `suite_e_budget.csv`, `suite_e_summary.json` | Sec. VI-F | Table VI |
 
 ## Notes
 
-- **Window convention (Algorithm 1):** Each evaluation slice has shape `(T + 1, N)`: index `0` initializes $X(0)$ and slots `t = 1..240` are active scheduling slots with ECDF horizon $k_i^- = \min(a_i + 1, h)$.
-- **Reproducibility:** Suites A, B, D, E and all deterministic Suite C metrics reproduce byte-for-byte in single-threaded mode; runtime latencies (`suite_c_timed_slots.csv`) are host-dependent (reported on Apple M1 Pro, macOS arm64, Python 3.12.12, NumPy 2.3.5).
-- **Historical real-trace tables:** Main Tables IV–V, VIII, X and Supplement Tables I–III (Intel Berkeley, Beijing PRSA, KETI) are retained descriptive summaries whose original paired raw logs are not distributed here.
+- **Window convention (Algorithm 1):** Each evaluation slice has shape `(T + 1, N)`: index `0` initializes $X(0)$ and slots `t = 1..T` are active scheduling slots (`T = 240` in Suites A, B, D, E) with ECDF horizon $k_i^- = \min(a_i + 1, h)$.
+- **Reproducibility:** Suites A, B, D, E and all deterministic Suite C metrics reproduce byte-for-byte in single-threaded mode; runtime latencies and peak memory fields in `suite_c_timed_slots.csv` and `suite_c_summary.json` are host-dependent (reported on Apple M1 Pro, macOS arm64, Python 3.12.12, NumPy 2.3.5).
+- **Archived real-trace tables:** Main Tables IV–V, VIII, Table IX (Intel `Loss` column), Table X, and Supplement Tables I–III (Intel Berkeley, Beijing PRSA, KETI) are archived descriptive summaries whose original paired raw logs are not distributed here.
 
 ## Citation
 

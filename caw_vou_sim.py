@@ -142,7 +142,7 @@ def holm_adjust(p_values: List[float]) -> List[float]:
 
 
 # ---------------------------------------------------------------------------
-# Configuration matching Table I of the manuscript
+# Configuration matching Table II of the manuscript
 # ---------------------------------------------------------------------------
 
 @dataclass
@@ -247,7 +247,7 @@ def fit_ar1_and_ecdf(X_train: np.ndarray, cfg: SimConfig) -> FittedModel:
 
 def ecdf_pvio_vec(mu: np.ndarray, sig2: np.ndarray, k_idx: np.ndarray,
                   ecdfs: List[np.ndarray], S_min: float, S_max: float) -> np.ndarray:
-    """Vectorized multi-horizon ECDF exit probability (Eq. 19)."""
+    """Vectorized multi-horizon ECDF exit probability (Eq. 20)."""
     sigma = np.sqrt(np.maximum(sig2, 0.0))
     out = np.empty_like(mu, dtype=np.float64)
     small = sigma <= 1e-9
@@ -293,7 +293,7 @@ def ecdf_pvio_fixed_k(mu: np.ndarray, sig2: np.ndarray, arr: np.ndarray,
 
 def student_t_irls_vec(mu_prior: np.ndarray, sig2_prior: np.ndarray,
                        m_obs: np.ndarray, sigma_meta: float, nu: float) -> Tuple[np.ndarray, np.ndarray]:
-    """2-iteration Student-t IRLS fusion (Eqs. 23-24)."""
+    """2-iteration Student-t IRLS fusion (Eqs. 25-26)."""
     if sigma_meta <= 0.0:
         return m_obs.copy(), np.zeros_like(sig2_prior)
     s2_meta = sigma_meta ** 2
@@ -564,7 +564,7 @@ def simulate_window(
         if profile_components and t >= eval_start:
             comp_acc["ar1_belief"] += (time.perf_counter() - t0) * 1e3
 
-        # 3. Grace-period debt (Eq. 20)
+        # 3. Grace-period debt (Eq. 21)
         t0 = time.perf_counter() if profile_components else 0.0
         D_pr = np.maximum(a_pr - tau0_pr, 0) * (B_pr / N) if B_pr > 0 else np.zeros(N)
         D_pay = np.maximum(a_pay - tau0_pay, 0) * (B_pay / N) if B_pay > 0 else np.zeros(N)
@@ -629,7 +629,7 @@ def simulate_window(
             if profile_components and t >= eval_start:
                 comp_acc["stage1_sort"] += (time.perf_counter() - t0) * 1e3
 
-        # 5. Stage 1 reception & metadata fusion (Eqs. 23-24)
+        # 5. Stage 1 reception & metadata fusion (Eqs. 25-26)
         t0 = time.perf_counter() if profile_components else 0.0
         mu_plus = mu_minus.copy()
         sig2_plus = sig2_minus.copy()
@@ -654,7 +654,7 @@ def simulate_window(
         if profile_components and t >= eval_start:
             comp_acc["irls_fusion"] += (time.perf_counter() - t0) * 1e3
 
-        # 6. Stage 2: Payload index & selection (Eq. 25)
+        # 6. Stage 2: Payload index & selection (Eq. 27)
         t0 = time.perf_counter() if profile_components else 0.0
         track_gap_post = np.minimum(((mu_plus - X_rep) ** 2) / dS2, cfg.G_max)
         pvio_post = ecdf_pvio_vec(mu_plus, sig2_plus, k_plus, model.ecdfs, S_min, S_max)
@@ -718,7 +718,7 @@ def simulate_window(
         if profile_components:
             slot_times[t] = (time.perf_counter() - t_slot_0) * 1e3
 
-        # 8. Evaluate end-of-slot threshold-critical loss (Eq. 13) & overshoot (Eq. 27)
+        # 8. Evaluate end-of-slot threshold-critical loss (Eq. 13) & overshoot (Eq. 33)
         if t >= eval_start:
             err = X_true[t] - X_rep
             out_true = (X_true[t] < S_min) | (X_true[t] > S_max)
