@@ -1,7 +1,7 @@
 """
-Regression tests for the Revise-2 controlled stress, physical-episode
-detection, Theorem 1 selection-gap bound, moving-block bootstrap, matched
-component controls, CC2420 WuR energy, and strict runtime causality.
+Unit tests for controlled stress tests, physical-episode detection,
+Theorem 1 selection-gap bound, moving-block bootstrap, matched component
+controls, CC2420 WuR energy, and strict runtime causality.
 """
 
 from __future__ import annotations

@@ -1,6 +1,6 @@
 """
-Run all Revise-2 controlled experiments deterministically and export results
-to results/ (JSON, CSV, and SHA256SUMS.txt).
+Run all five controlled experimental suites deterministically and export
+results to results/ (JSON, CSV, and SHA256SUMS.txt).
 
 Experiments:
   Suite A: Non-ideal & mismatched-model stress tests (50 paired adjacent windows)
