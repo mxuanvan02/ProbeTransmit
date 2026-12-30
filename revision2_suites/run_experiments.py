@@ -25,6 +25,7 @@ Experiments:
 
 from __future__ import annotations
 import csv
+from fractions import Fraction
 import gc
 import hashlib
 import json
@@ -355,6 +356,27 @@ def run_suite_a() -> Dict:
 # Suite B: Matched Burst Physical-Episode Sweep & Theorem 1 Validation
 # ---------------------------------------------------------------------------
 
+def theorem1_bound(N: int, B: int, w_debt: float, c_grace: float, delta_V: float) -> int:
+    """
+    Exact Theorem 1 conservative selection-gap bound using rational arithmetic
+    (immune to IEEE-754 floor truncation when delta_V / w_eff is an exact integer):
+      tau0 = floor(c_grace * N / B),
+      K    = floor(delta_V / (w_debt * B / N)) + 1,
+      H    = tau0 + K + floor((N - 1) / B).
+    """
+    if not (1 <= B <= N):
+        raise ValueError(f"Budget B={B} must satisfy 1 <= B <= N={N}")
+    if w_debt <= 0.0:
+        raise ValueError(f"w_debt={w_debt} must be strictly positive for Theorem 1")
+    c_frac = Fraction(str(c_grace))
+    w_frac = Fraction(str(w_debt))
+    dv_frac = Fraction(str(delta_V))
+    tau0 = int(c_frac * N // B)
+    w_eff = w_frac * Fraction(B, N)
+    K = int(dv_frac // w_eff) + 1
+    return tau0 + K + (N - 1) // B
+
+
 def run_adversarial_gap_check(
     N: int,
     B: int,
@@ -367,14 +389,8 @@ def run_adversarial_gap_check(
     Fixed adversarial trajectory: worst-tie-break sensor (N - 1) has urgency 0,
     all other N - 1 sensors have urgency delta_V. Returns (observed_max_sel_gap, thm1_bound_H).
     """
-    if not (1 <= B <= N):
-        raise ValueError(f"Budget B={B} must satisfy 1 <= B <= N={N}")
-    if w_debt <= 0.0:
-        raise ValueError(f"w_debt={w_debt} must be strictly positive for Theorem 1")
-    tau0 = int(math.floor(c_grace * N / B))
-    w_eff = w_debt * B / N
-    K = int(math.floor(delta_V / w_eff)) + 1
-    H = tau0 + K + int(math.floor((N - 1) / B))
+    H = theorem1_bound(N, B, w_debt, c_grace, delta_V)
+    tau0 = int(Fraction(str(c_grace)) * N // B)
 
     a_sel = np.zeros(N, dtype=np.int64)
     u = np.full(N, delta_V, dtype=np.float64)
@@ -465,12 +481,7 @@ def run_suite_b() -> Dict:
         cond_max = int(np.max(det_delays)) if n_det > 0 else 0
 
         l_m, l_ci = t_ci_95(np.asarray(losses))
-        delta_v = cfg.delta_V
-        if w_pay > 0:
-            w_eff = w_pay * cfg.B_pay / cfg.N
-            H_bound = int(math.floor(c_gr * cfg.N / cfg.B_pay)) + int(math.floor(delta_v / w_eff)) + 1 + (cfg.N - 1) // cfg.B_pay
-        else:
-            H_bound = None
+        H_bound = theorem1_bound(cfg.N, cfg.B_pay, w_pay, c_gr, cfg.delta_V) if w_pay > 0 else None
         row = {
             "label": label,
             "w_debt_pay": w_pay,

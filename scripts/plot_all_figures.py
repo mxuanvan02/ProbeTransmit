@@ -172,7 +172,8 @@ def _two_sided_wilcoxon(raw: pd.DataFrame, dist: str, eps: float, col: str) -> f
 
 def plot_fig6_volatile_crossover(fig_dir: Path):
     df = pd.read_csv(DOCS / "exp4_volatile_summary.csv")
-    raw = pd.read_csv(DOCS / "exp4_volatile_raw.csv")
+    raw_path = DOCS / "exp4_volatile_raw.csv"
+    raw = pd.read_csv(raw_path) if raw_path.exists() else None
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(8.2, 2.60), constrained_layout=True)
     fig.set_constrained_layout_pads(w_pad=0.08, wspace=0.06)
 
@@ -193,14 +194,15 @@ def plot_fig6_volatile_crossover(fig_dir: Path):
     ax1.axvline(0.65, color=GRAY, linestyle="--", linewidth=1.0, alpha=0.8)
     ax1.annotate(r"Parity ($\varepsilon \leq 0.65$)", xy=(0.24, 0.035), fontsize=8.2, color=DARK)
     row_g10 = g[(g.policy == "Severity VoU") & (g.eps == 1.0)].iloc[0]
-    p_g10_loss = _two_sided_wilcoxon(raw, "gaussian", 1.0, "loss_mean")
-    p_g10_max = _two_sided_wilcoxon(raw, "gaussian", 1.0, "overshoot_max")
-    ax1.annotate(
-        rf"$\varepsilon=1.0$: $p_{{\mathrm{{loss}}}}={p_g10_loss:.3f}$" + "\n" + rf"$p_{{\max}}={p_g10_max:.3f}$",
-        xy=(1.0, float(row_g10["loss_mean"])), xytext=(0.76, 0.008),
-        arrowprops=dict(arrowstyle="->", color=GREEN, lw=1.1),
-        fontsize=8.0, color=GREEN,
-    )
+    if raw is not None:
+        p_g10_loss = _two_sided_wilcoxon(raw, "gaussian", 1.0, "loss_mean")
+        p_g10_max = _two_sided_wilcoxon(raw, "gaussian", 1.0, "overshoot_max")
+        ax1.annotate(
+            rf"$\varepsilon=1.0$: $p_{{\mathrm{{loss}}}}={p_g10_loss:.3f}$" + "\n" + rf"$p_{{\max}}={p_g10_max:.3f}$",
+            xy=(1.0, float(row_g10["loss_mean"])), xytext=(0.76, 0.008),
+            arrowprops=dict(arrowstyle="->", color=GREEN, lw=1.1),
+            fontsize=8.0, color=GREEN,
+        )
     ax1.set_title(r"(a) Gaussian field: loss vs. volatility $\varepsilon$", fontsize=10.2)
     ax1.set_xlabel(r"Innovation-to-distance scale $\varepsilon = \sigma_{\omega}/(u-\mu_{\mathrm{base}})$", fontsize=9.8)
     ax1.set_ylabel(r"Safety-critical loss $J$ ($\downarrow$)", fontsize=9.8)
@@ -215,10 +217,22 @@ def plot_fig6_volatile_crossover(fig_dir: Path):
         y = s["overshoot_max"].to_numpy()
         ax2.plot(x, y, color=col, marker=mk, linestyle=ls, linewidth=1.9, markersize=5, label=lab)
     row_t14 = st[(st.policy == "Severity VoU") & (st.eps == 1.4)].iloc[0]
-    p_t14_max = _two_sided_wilcoxon(raw, "student_t", 1.4, "overshoot_max")
+    row_ep14 = st[(st.policy == "Exit-Prob VoU") & (st.eps == 1.4)].iloc[0]
+    if raw is not None:
+        p_t14_max = _two_sided_wilcoxon(raw, "student_t", 1.4, "overshoot_max")
+        annot_txt = (
+            rf"$\varepsilon=1.4$: $\max$ {float(row_t14['overshoot_max']):.2f} ($p={p_t14_max:.3f}$)"
+            + "\n"
+            + rf"P99 over.: {float(row_t14['overshoot_p99']):.4f}$^\circ$C vs. {float(row_ep14['overshoot_p99']):.4f}$^\circ$C"
+        )
+    else:
+        annot_txt = (
+            rf"$\varepsilon=1.4$: $\max$ {float(row_t14['overshoot_max']):.2f}$^\circ$C vs. {float(row_ep14['overshoot_max']):.2f}$^\circ$C"
+            + "\n"
+            + rf"P99 over.: {float(row_t14['overshoot_p99']):.4f}$^\circ$C vs. {float(row_ep14['overshoot_p99']):.4f}$^\circ$C"
+        )
     ax2.annotate(
-        rf"$\varepsilon=1.4$: $\max$ {float(row_t14['overshoot_max']):.2f} ($p={p_t14_max:.3f}$)"
-        + "\n" + rf"P99 over.: {float(row_t14['overshoot_p99']):.4f}$^\circ$C vs. 0.0055$^\circ$C",
+        annot_txt,
         xy=(1.4, float(row_t14["overshoot_max"])), xytext=(0.14, 5.2),
         arrowprops=dict(arrowstyle="->", color=GREEN, lw=1.1),
         fontsize=8.0, color=GREEN,
@@ -449,7 +463,7 @@ def plot_fig8_theory_debt(fig_dir: Path):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Generate the 5 manuscript PDF figures from docs/*.csv.")
+    ap = argparse.ArgumentParser(description="Generate archived real-trace summary PDF figures from docs/*.csv.")
     ap.add_argument("--out-dir", type=Path, default=DEFAULT_FIG_DIR,
                     help="Output directory for generated PDF figures (default: figures/)")
     args = ap.parse_args()
@@ -457,7 +471,6 @@ def main():
     fig_dir.mkdir(parents=True, exist_ok=True)
     _setup_rc()
     plot_fig4_sensitivity(fig_dir)
-    plot_fig5_lp_bridge(fig_dir)
     plot_fig6_volatile_crossover(fig_dir)
     plot_fig7_channel_energy(fig_dir)
     plot_fig8_theory_debt(fig_dir)

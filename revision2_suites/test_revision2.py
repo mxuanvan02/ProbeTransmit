@@ -29,6 +29,7 @@ from run_experiments import (
     gen_base_ar1_t3,
     radio_energy_model,
     run_adversarial_gap_check,
+    theorem1_bound,
 )
 from probe_transmit.data import expand_virtual_loops
 
@@ -173,6 +174,11 @@ def test_theorem1_selection_gap_bound_including_zero_delta_v():
             expected_h = int(math.floor(c_v * N_v / B_v)) + 1 + (N_v - 1) // B_v
             assert bound == expected_h
             assert obs == int(math.ceil(N_v / B_v))
+
+    # Exact rational edge case where float 12.0 / (0.8 * 3 / 18) = 89.99999999999999 < 90
+    obs_rat, bound_rat = run_adversarial_gap_check(18, 3, 0.8, 1.5, delta_V=12.0, T_adv=400)
+    assert bound_rat == 105 and theorem1_bound(18, 3, 0.8, 1.5, 12.0) == 105
+    assert obs_rat <= bound_rat
 
 
 def test_cc2420_energy_block_bootstrap_and_split_safe_virtual_loops():

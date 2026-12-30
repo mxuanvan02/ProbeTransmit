@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 import sys
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -31,10 +32,13 @@ from probe_transmit.simulator import run_window  # noqa: E402
 
 def sim_adversarial_accumulating(N: int, B: int, w_debt: float, delta_v: float, grace_c: float, T: int = 800) -> tuple[int, int]:
     """Adversarial urgency: node N-1 has V_min=0, competitors have V_max=delta_v.
-    Returns (max_observed_gap, theorem1_bound) using strict-overtaking K = floor(delta_v / w_eff) + 1."""
-    tau0 = int(math.floor(grace_c * (N / B)))
-    w_eff = w_debt * (B / N)
-    bound = tau0 + (N - 1) // B + int(math.floor(delta_v / w_eff)) + 1
+    Returns (max_observed_gap, theorem1_bound) using exact rational arithmetic."""
+    c_frac = Fraction(str(grace_c))
+    w_frac = Fraction(str(w_debt))
+    dv_frac = Fraction(str(delta_v))
+    tau0 = int(c_frac * N // B)
+    w_eff = w_frac * Fraction(B, N)
+    bound = tau0 + (N - 1) // B + int(dv_frac // w_eff) + 1
     last_served = np.zeros(N, dtype=int)
     max_gap = 0
     for t in range(1, T + 1):

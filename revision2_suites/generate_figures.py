@@ -77,7 +77,8 @@ def make_fig_robustness_delay():
         )
 
     ax1.set_yscale("log")
-    ax1.set_ylim(1e-3, 0.7)
+    all_vals = [sa["scenarios"][sk][p]["loss_mean"] for sk in sc_keys for p in pols]
+    ax1.set_ylim(min(1e-3, min(all_vals) * 0.5), max(0.7, max(all_vals) * 1.6))
     ax1.set_xticks(x)
     ax1.set_xticklabels(sc_labels)
     ax1.set_ylabel("Mean loss (log scale)")
@@ -88,7 +89,7 @@ def make_fig_robustness_delay():
         frameon=False, columnspacing=0.8, handletextpad=0.4
     )
 
-    # --- Panel (b): Suite B physical-episode detection outcomes (1330 episodes) ---
+    # --- Panel (b): Suite B physical-episode detection outcomes (fixed physical denominator) ---
     rows = [r for r in sb["multi_excursion_delay"] if r["c_grace"] == 2.0]
     ws = [r["w_debt_pay"] for r in rows]
     x2 = np.arange(len(ws))
@@ -108,7 +109,7 @@ def make_fig_robustness_delay():
     ax2.set_xticklabels([f"{w:g}" for w in ws])
     ax2.set_xlabel("Payload debt weight ($c = 2$)")
     ax2.set_ylabel("Delay among detected episodes (slots)")
-    ax2.set_ylim(0.0, 8.8)
+    ax2.set_ylim(0.0, max(8.8, max(dd_p95) * 1.15))
     ax2.grid(axis="y", zorder=0)
     ax2.set_title("(b) Physical-episode Detection Outcomes", pad=34)
 
@@ -154,7 +155,7 @@ def make_fig_scalability_energy():
     ax1.set_ylabel("Per-Slot Latency (ms, $\\downarrow$)", color=C_BLUE)
     ax1.tick_params(axis="y", labelcolor=C_BLUE)
     ax1.set_ylim(0, max(1.35, max(p99_ms) * 1.15))
-    ax1.set_xlim(0, 1050)
+    ax1.set_xlim(0, max(Ns) * 1.05)
     ax1.grid(True, zorder=0)
     ax1.set_title("(a) Runtime & Dynamic Memory Scaling", pad=34)
 
@@ -162,7 +163,7 @@ def make_fig_scalability_energy():
     l3 = ax1r.plot(Ns, mem_mb, ":^", color=C_GREEN, markersize=4.5, linewidth=1.3, label="Peak traced mem. (MiB)")
     ax1r.set_ylabel("Peak traced memory (MiB)", color=C_GREEN)
     ax1r.tick_params(axis="y", labelcolor=C_GREEN)
-    ax1r.set_ylim(0, 3.6)
+    ax1r.set_ylim(0, max(3.6, max(mem_mb) * 1.2))
 
     lines = l1 + l2 + l3
     labels = [l.get_label() for l in lines]
@@ -175,8 +176,13 @@ def make_fig_scalability_energy():
     # Sweep P_wur from 0.5 to 12 uW for false wake = 0%, 5%, 15%
     import sys
     sys.path.insert(0, BASE_DIR)
+    from caw_vou_sim import SimConfig
     from run_experiments import radio_energy_model
 
+    cfg_nom = SimConfig()
+    slot_sec = 30.0
+    nom_p_wur = 2.0
+    nom_t_wu = 2.0
     p_wurs = np.linspace(0.5, 12.0, 50)
     for fw, col, ls, lab in [
         (0.0, C_BLUE, "-", "False wake $f_{\\mathrm{fw}}{=}0\\%$"),
@@ -185,21 +191,30 @@ def make_fig_scalability_energy():
     ]:
         savs = []
         for pw in p_wurs:
-            e44, ep = radio_energy_model(30, 4, 4, P_wur_uW=float(pw), t_wu_ms=2.0, false_wake_prob=fw)
+            e44, ep = radio_energy_model(
+                cfg_nom.N, cfg_nom.B_pr, cfg_nom.B_pay,
+                P_wur_uW=float(pw), t_wu_ms=nom_t_wu, false_wake_prob=fw, delta_t=slot_sec
+            )
             savs.append(100.0 * (1.0 - e44 / ep))
         ax2.plot(p_wurs, savs, linestyle=ls, color=col, linewidth=1.5, label=lab)
 
     ax2.axhline(0.0, color="#333333", linestyle="-", linewidth=0.8, alpha=0.7)
-    # Compute nominal point (2 uW) and exact analytical break-even from radio_energy_model
-    e_nom, e_push_nom = radio_energy_model(30, 4, 4, P_wur_uW=2.0, t_wu_ms=2.0, false_wake_prob=0.0)
+    # Compute nominal point and exact analytical break-even from radio_energy_model
+    e_nom, e_push_nom = radio_energy_model(
+        cfg_nom.N, cfg_nom.B_pr, cfg_nom.B_pay,
+        P_wur_uW=nom_p_wur, t_wu_ms=nom_t_wu, false_wake_prob=0.0, delta_t=slot_sec
+    )
     nom_sav = 100.0 * (1.0 - e_nom / e_push_nom)
-    e_zero_wur, _ = radio_energy_model(30, 4, 4, P_wur_uW=0.0, t_wu_ms=2.0, false_wake_prob=0.0)
-    p_wur_be = ((e_push_nom - e_zero_wur) / 30.0) * 1e3  # mW -> uW at delta_t = 30 s
+    e_zero_wur, _ = radio_energy_model(
+        cfg_nom.N, cfg_nom.B_pr, cfg_nom.B_pay,
+        P_wur_uW=0.0, t_wu_ms=nom_t_wu, false_wake_prob=0.0, delta_t=slot_sec
+    )
+    p_wur_be = ((e_push_nom - e_zero_wur) / slot_sec) * 1e3  # mW -> uW
 
-    ax2.scatter([2.0], [nom_sav], color=C_BLUE, s=36, zorder=5)
+    ax2.scatter([nom_p_wur], [nom_sav], color=C_BLUE, s=36, zorder=5)
     ax2.annotate(
-        f"Nominal (2 $\\mu$W)\n+{nom_sav:.1f}%",
-        xy=(2.0, nom_sav), xytext=(3.6, 36.0),
+        f"Nominal ({nom_p_wur:g} $\\mu$W)\n+{nom_sav:.1f}%",
+        xy=(nom_p_wur, nom_sav), xytext=(3.6, 36.0),
         fontsize=7.3, color=C_BLUE, fontweight="bold",
         arrowprops={"arrowstyle": "->", "color": C_BLUE, "lw": 0.9},
     )
@@ -246,7 +261,7 @@ def make_fig_thm2_validation():
     ax1.set_xticklabels([f"{w:g}" for w in ws])
     ax1.set_xlabel("Payload Debt Weight $w_{\\mathrm{debt}}^{\\mathrm{pay}}$ ($N = 30, B = 4$)")
     ax1.set_ylabel("Largest observed gap (slots)")
-    ax1.set_ylim(0, 260)
+    ax1.set_ylim(0, max(260, max(r["H_c2"] for r in aw) * 1.12))
     ax1.grid(True, zorder=0)
     ax1.set_title("(a) Adversarial Gap vs. Debt Weight", pad=34)
     ax1.legend(
@@ -275,7 +290,7 @@ def make_fig_thm2_validation():
     ax2.set_xticklabels(nb_labels)
     ax2.set_xlabel("Network Configuration $(N, B)$ ($w_{\\mathrm{debt}} = 1.0$)")
     ax2.set_ylabel("Largest observed gap (slots)")
-    ax2.set_ylim(0, 145)
+    ax2.set_ylim(0, max(145, max(r["H_c2"] for r in anb) * 1.16))
     ax2.grid(axis="y", zorder=0)
     ax2.set_title("(b) Adversarial Gap vs. $(N, B)$ Scaling", pad=24)
     ax2.legend(
